@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use retrieval_core::models::Chunk;
 use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
 
 use crate::config::DatasetConfig;
 
@@ -21,14 +22,18 @@ pub struct Question {
 
 #[derive(Debug)]
 pub struct Dataset {
+    /// Fingerprint of the chunk file. Any change to the file changes it.
+    pub sha256: String,
     pub chunks: Vec<Chunk>,
     pub questions: Vec<Question>,
 }
 
 impl Dataset {
     pub fn load(config: &DatasetConfig) -> Result<Self> {
+        let chunk_bytes = read(&config.chunks)?;
         let dataset = Dataset {
-            chunks: parse_chunks(&read(&config.chunks)?)
+            sha256: format!("{:x}", Sha256::digest(&chunk_bytes)),
+            chunks: parse_chunks(&chunk_bytes)
                 .with_context(|| format!("problem in {}", config.chunks.display()))?,
             questions: parse_questions(&read(&config.questions)?)
                 .with_context(|| format!("problem in {}", config.questions.display()))?,
@@ -121,6 +126,7 @@ mod tests {
     /// Loads the small dataset above and returns the validation result.
     fn check(chunks: &str, questions: &str) -> Result<Dataset> {
         let dataset = Dataset {
+            sha256: String::new(),
             chunks: parse_chunks(chunks.as_bytes())?,
             questions: parse_questions(questions.as_bytes())?,
         };

@@ -20,6 +20,8 @@
 | 16 | 2026-12-22 | No automatic retries for llama-server. | A local failure is a real problem and should be visible. Azure will need retries (Phase 4). |
 | 17 | 2026-12-22 | TurboVec pinned to 1.1.2, without its optional calibration. | Same version and setup as the previous project, so it is a known baseline. |
 | 18 | 2026-12-22 | An index is a folder with the vectors and their chunk IDs. Loading fails if the counts differ. | Catches a missing or incomplete ID file. It would not catch different IDs with the same count. |
+| 19 | 2026-12-22 | Embeddings are saved separately from the index, in chunk order, after every batch. | A stopped run continues, and new index settings do not need new embeddings. |
+| 20 | 2026-12-22 | Saved embeddings record the model, dimensions, prefix and dataset fingerprint. Any difference is an error. | Vectors from different models, prompts or datasets can never be mixed. |
 
 ## Open questions
 

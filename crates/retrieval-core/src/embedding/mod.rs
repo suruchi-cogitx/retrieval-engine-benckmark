@@ -5,6 +5,7 @@ pub mod mock;
 
 use async_trait::async_trait;
 
+use crate::config::EmbeddingConfig;
 use crate::error::Error;
 
 /// How far a vector's length may be from 1 because of rounding.
@@ -21,10 +22,28 @@ pub trait EmbeddingProvider: Send + Sync {
 
     fn dimensions(&self) -> usize;
 
+    /// Text added before every document. It changes the vectors, so it is recorded with them.
+    fn document_prefix(&self) -> &str {
+        ""
+    }
+
     /// Embeds a batch of documents. Returns one vector per text, in the same order.
     async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, Error>;
 
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>, Error>;
+}
+
+/// Creates the provider chosen in the configuration.
+pub async fn connect(config: &EmbeddingConfig) -> Result<Box<dyn EmbeddingProvider>, Error> {
+    match config {
+        EmbeddingConfig::LlamaServer(config) => {
+            let provider = llama_server::LlamaServerProvider::connect(config.clone()).await?;
+            Ok(Box::new(provider))
+        }
+        EmbeddingConfig::AzureOpenAi { .. } => Err(Error::InvalidConfig(
+            "azure-openai is not implemented yet (Phase 4)".into(),
+        )),
+    }
 }
 
 /// Checks vectors received from a model. It reports problems and never repairs them.

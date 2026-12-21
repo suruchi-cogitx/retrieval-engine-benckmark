@@ -1,6 +1,9 @@
 # Build output
 /target
 
+# Generated embeddings and indexes (large, can be recreated)
+/artifacts
+
 # Credentials
 .env
 
