@@ -18,8 +18,12 @@
 | 14 | 2026-12-22 | Every search returns its embedding time and search time. | Both pipelines are timed by the same code. |
 | 15 | 2026-12-22 | The model name comes from llama-server, not from the config. | It records what is really loaded. |
 | 16 | 2026-12-22 | No automatic retries for llama-server. | A local failure is a real problem and should be visible. Azure will need retries (Phase 4). |
+| 17 | 2026-12-22 | TurboVec pinned to 1.1.2, without its optional calibration. | Same version and setup as the previous project, so it is a known baseline. |
+| 18 | 2026-12-22 | An index is a folder with the vectors and their chunk IDs. Loading fails if the counts differ. | Catches a missing or incomplete ID file. It would not catch different IDs with the same count. |
 
 ## Open questions
+
+- Would TurboVec calibration improve recall? Its documentation claims about 2.5 points on average. Test only after the baseline.
 
 - Vector search currently runs on an async thread, so a slow search could delay other requests. Measure this in Phase 5 before moving it to a separate thread.
 

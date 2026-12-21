@@ -1,5 +1,7 @@
 //! Storing vectors and finding the closest ones.
 
+pub mod turbovec;
+
 use std::path::Path;
 
 use crate::error::Error;

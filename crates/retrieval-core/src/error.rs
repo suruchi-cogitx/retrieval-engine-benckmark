@@ -7,6 +7,9 @@ pub enum Error {
     #[error("embedding failed: {0}")]
     Embedding(String),
 
+    #[error("vector store problem: {0}")]
+    VectorStore(String),
+
     /// No usable reply: connection problems, timeouts and unreadable responses.
     #[error("request to the embedding service failed")]
     Request(#[from] reqwest::Error),
