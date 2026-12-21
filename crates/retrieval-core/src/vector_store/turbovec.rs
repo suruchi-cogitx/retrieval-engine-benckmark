@@ -2,18 +2,16 @@
 //!
 //! Compression makes the scores approximate. TurboVec's optional calibration is not used.
 
-use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 
 use turbovec::TurboQuantIndex;
 
-use super::{SearchHit, VectorStore};
+use super::{SearchHit, VectorStore, check_query, failed, load_chunk_ids, save_chunk_ids};
 use crate::embedding::check_vectors;
 use crate::error::Error;
 
 const INDEX_FILE: &str = "index.tv";
-const CHUNK_IDS_FILE: &str = "chunk_ids.json";
 
 pub struct TurbovecStore {
     index: TurboQuantIndex,
@@ -38,18 +36,7 @@ impl TurbovecStore {
     pub fn load(folder: &Path) -> Result<Self, Error> {
         let index = TurboQuantIndex::load(folder.join(INDEX_FILE))
             .map_err(|e| failed("load the TurboVec index", e))?;
-        let json =
-            fs::read(folder.join(CHUNK_IDS_FILE)).map_err(|e| failed("read the chunk IDs", e))?;
-        let chunk_ids: Vec<String> =
-            serde_json::from_slice(&json).map_err(|e| failed("read the chunk IDs", e))?;
-
-        if index.len() != chunk_ids.len() {
-            return Err(Error::VectorStore(format!(
-                "the index has {} vectors but {} chunk IDs",
-                index.len(),
-                chunk_ids.len()
-            )));
-        }
+        let chunk_ids = load_chunk_ids(folder, index.len())?;
         let dimensions = index
             .dim_opt()
             .ok_or_else(|| Error::VectorStore("the index has no dimensions".into()))?;
@@ -87,13 +74,7 @@ impl VectorStore for TurbovecStore {
     }
 
     fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<SearchHit>, Error> {
-        if query.len() != self.dimensions {
-            return Err(Error::VectorStore(format!(
-                "the query has {} dimensions, but the index has {}",
-                query.len(),
-                self.dimensions
-            )));
-        }
+        check_query(query, self.dimensions)?;
         if self.is_empty() || top_k == 0 {
             return Ok(Vec::new());
         }
@@ -119,20 +100,15 @@ impl VectorStore for TurbovecStore {
         self.index
             .write(folder.join(INDEX_FILE))
             .map_err(|e| failed("save the TurboVec index", e))?;
-        let json =
-            serde_json::to_vec(&self.chunk_ids).map_err(|e| failed("save the chunk IDs", e))?;
-        fs::write(folder.join(CHUNK_IDS_FILE), json).map_err(|e| failed("save the chunk IDs", e))
+        save_chunk_ids(folder, &self.chunk_ids)
     }
-}
-
-fn failed(action: &str, cause: impl Display) -> Error {
-    Error::VectorStore(format!("cannot {action}: {cause}"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use super::super::CHUNK_IDS_FILE;
     use super::*;
 
     const DIMENSIONS: usize = 64;

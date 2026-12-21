@@ -24,6 +24,11 @@
 | 20 | 2026-12-22 | Saved embeddings record the model, dimensions, prefix and dataset fingerprint. Any difference is an error. | Vectors from different models, prompts or datasets can never be mixed. |
 | 21 | 2026-12-22 | Each index keeps a copy of the embedding manifest, checked when it is opened. | An index can only be searched with the model that made it. |
 | 22 | 2026-12-22 | Each index setting has its own folder, such as `turbovec-4bit`. | 2-bit and 4-bit indexes can be compared without rebuilding. |
+| 23 | 2026-12-22 | Wait for the v2 dataset before embedding a full corpus. Use the 1,000-chunk sample until then. | In the original data, the top 10 results for LIN-Q0001 were ten copies of one template (scores 0.846 to 0.856). The expected chunk came sixth, by chance. |
+| 24 | 2026-12-22 | Build the FAISS store before the full Phase 3 run. | It needs neither the v2 dataset nor paid Azure calls. |
+| 25 | 2026-12-22 | FAISS is an optional Cargo feature, off by default. `faiss-next` is pinned to 0.6.0. | It needs a native library. An application that only uses TurboVec should not have to install it. |
+| 26 | 2026-12-22 | A higher score is always better. For `IndexFlatL2` the score is minus the squared distance. | FAISS returns distances for L2, where lower is better. One rule for every store avoids sorting mistakes. |
+| 27 | 2026-12-22 | FAISS searches run one at a time, behind a lock. | `faiss-next` requires exclusive access to search. |
 
 ## Open questions
 
@@ -32,6 +37,7 @@
 - Vector search currently runs on an async thread, so a slow search could delay other requests. Measure this in Phase 5 before moving it to a separate thread.
 
 - Does `faiss-next` 0.6.0 support `IndexPQFastScan`? Test in Phase 4.
-- `faiss-next` search needs exclusive access, so concurrent searches queue behind a lock. Decide how to measure this in Phase 5.
+- `faiss-next` 0.6.0 is tested by its authors with FAISS 1.14, but 1.16.1 is installed. Our tests must confirm that they work together.
+- How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store has not been compiled or tested yet, and waits for this decision.
 - Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.
-- Which dataset will the final run use: the original 100,000 chunks or v2? The config currently points to the original.
+- The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader.
