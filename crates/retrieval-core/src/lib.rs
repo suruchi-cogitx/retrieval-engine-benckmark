@@ -4,4 +4,5 @@ pub mod config;
 pub mod embedding;
 pub mod error;
 pub mod models;
+pub mod pipeline;
 pub mod vector_store;
