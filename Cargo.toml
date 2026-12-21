@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/retrieval-core",
+    "crates/retrieval-bench",
+]

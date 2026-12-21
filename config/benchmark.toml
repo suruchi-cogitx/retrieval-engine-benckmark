@@ -1,0 +1,29 @@
+# Paths are relative to the folder you run cargo from (the main folder).
+
+top_k = 10
+
+[dataset]
+chunks = "chunks.json"
+expected_chunks = 100000
+
+# Pipeline A
+[pipelines.gemma-turbovec.embedding]
+provider = "llama-server"
+url = "http://127.0.0.1:8099"
+dimensions = 768
+document_prefix = "title: none | text: "
+query_prefix = "task: search result | query: "
+
+[pipelines.gemma-turbovec.vector_store]
+kind = "turbovec"
+bits = 4
+
+# Pipeline B
+[pipelines.azure-faiss.embedding]
+provider = "azure-openai"
+deployment = "text-embedding-3-small"
+dimensions = 1536
+
+[pipelines.azure-faiss.vector_store]
+kind = "faiss"
+index = "flat-ip"
