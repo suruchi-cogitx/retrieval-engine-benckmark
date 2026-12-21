@@ -1,10 +1,13 @@
 //! Answers queries by combining one embedding provider with one vector store.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::embedding::EmbeddingProvider;
+use crate::config::{PipelineConfig, VectorStoreConfig};
+use crate::embedding::{self, EmbeddingProvider};
 use crate::error::Error;
-use crate::vector_store::{SearchHit, VectorStore};
+use crate::ingestion;
+use crate::vector_store::{self, SearchHit, VectorStore};
 
 /// Works with any provider and any store. The store must already contain vectors
 /// made by the same model as the provider.
@@ -38,6 +41,35 @@ impl RetrievalPipeline {
         Ok(Self { embedding, store })
     }
 
+    /// Connects to the configured provider and opens a saved index.
+    pub async fn open(config: &PipelineConfig, index_folder: &Path) -> Result<Self, Error> {
+        let embedding = embedding::connect(&config.embedding).await?;
+        Self::from_index(embedding, &config.vector_store, index_folder)
+    }
+
+    /// Opens a saved index, but only if `embedding` is the model that made it.
+    pub fn from_index(
+        embedding: Box<dyn EmbeddingProvider>,
+        config: &VectorStoreConfig,
+        index_folder: &Path,
+    ) -> Result<Self, Error> {
+        let manifest = ingestion::read_manifest(index_folder)?;
+        if manifest.model != embedding.model()
+            || manifest.dimensions != embedding.dimensions()
+            || manifest.document_prefix != embedding.document_prefix()
+        {
+            return Err(Error::InvalidConfig(format!(
+                "the index was made with different embedding settings: {manifest:?}"
+            )));
+        }
+        Self::new(embedding, vector_store::load(config, index_folder)?)
+    }
+
+    /// Number of chunks that can be found.
+    pub fn indexed_chunks(&self) -> usize {
+        self.store.len()
+    }
+
     pub async fn search(&self, query: &str, top_k: usize) -> Result<SearchResponse, Error> {
         let start = Instant::now();
         let vector = self.embedding.embed_query(query).await?;
@@ -57,8 +89,6 @@ impl RetrievalPipeline {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::embedding::mock::MockEmbeddingProvider;
 

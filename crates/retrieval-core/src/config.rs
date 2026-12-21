@@ -67,6 +67,19 @@ impl EmbeddingConfig {
     }
 }
 
+impl VectorStoreConfig {
+    /// Folder name for this index, so indexes with different settings can coexist.
+    pub fn name(&self) -> String {
+        match self {
+            VectorStoreConfig::Turbovec { bits } => format!("turbovec-{bits}bit"),
+            VectorStoreConfig::Faiss { index } => match index {
+                FaissIndex::FlatIp => "faiss-flat-ip".into(),
+                FaissIndex::FlatL2 => "faiss-flat-l2".into(),
+            },
+        }
+    }
+}
+
 impl PipelineConfig {
     /// Checks the rules that the types cannot express.
     pub fn validate(&self) -> Result<(), Error> {

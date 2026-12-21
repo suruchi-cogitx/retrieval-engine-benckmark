@@ -4,7 +4,35 @@ pub mod turbovec;
 
 use std::path::Path;
 
+use crate::config::VectorStoreConfig;
 use crate::error::Error;
+
+/// Creates an empty store of the kind chosen in the configuration.
+pub fn create(
+    config: &VectorStoreConfig,
+    dimensions: usize,
+) -> Result<Box<dyn VectorStore>, Error> {
+    match config {
+        VectorStoreConfig::Turbovec { bits } => {
+            Ok(Box::new(turbovec::TurbovecStore::new(dimensions, *bits)?))
+        }
+        VectorStoreConfig::Faiss { .. } => Err(faiss_missing()),
+    }
+}
+
+/// Opens a saved store of the kind chosen in the configuration.
+pub fn load(config: &VectorStoreConfig, folder: &Path) -> Result<Box<dyn VectorStore>, Error> {
+    match config {
+        VectorStoreConfig::Turbovec { .. } => {
+            Ok(Box::new(turbovec::TurbovecStore::load(folder)?))
+        }
+        VectorStoreConfig::Faiss { .. } => Err(faiss_missing()),
+    }
+}
+
+fn faiss_missing() -> Error {
+    Error::InvalidConfig("faiss is not implemented yet (Phase 4)".into())
+}
 
 /// One search result.
 #[derive(Debug, Clone, PartialEq)]
