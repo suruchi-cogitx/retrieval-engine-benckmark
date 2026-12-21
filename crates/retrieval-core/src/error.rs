@@ -3,4 +3,7 @@
 pub enum Error {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("embedding failed: {0}")]
+    Embedding(String),
 }

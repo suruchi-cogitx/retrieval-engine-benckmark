@@ -4,5 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-trait = "0.1.92"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt"] }

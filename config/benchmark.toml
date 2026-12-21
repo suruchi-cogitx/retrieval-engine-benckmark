@@ -5,6 +5,8 @@ top_k = 10
 [dataset]
 chunks = "chunks.json"
 expected_chunks = 100000
+questions = "benchmark_questions_with_chunk_ground_truth.csv"
+expected_questions = 1000
 
 # Pipeline A
 [pipelines.gemma-turbovec.embedding]

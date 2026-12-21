@@ -21,6 +21,9 @@ pub struct BenchmarkConfig {
 pub struct DatasetConfig {
     pub chunks: PathBuf,
     pub expected_chunks: usize,
+    /// The question file that includes the expected chunk IDs.
+    pub questions: PathBuf,
+    pub expected_questions: usize,
 }
 
 impl BenchmarkConfig {

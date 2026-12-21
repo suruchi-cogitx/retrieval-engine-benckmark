@@ -1,4 +1,7 @@
 //! Reusable retrieval library. It knows nothing about benchmarks.
 
 pub mod config;
+pub mod embedding;
 pub mod error;
+pub mod models;
+pub mod vector_store;
