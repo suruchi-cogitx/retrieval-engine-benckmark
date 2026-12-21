@@ -16,6 +16,8 @@
 | 12 | 2026-12-22 | Providers must return vectors of length 1. Others are rejected, not repaired. | Normalisation is never changed silently, and inner product then equals cosine similarity. |
 | 13 | 2026-12-22 | The pipeline only answers queries. Embedding documents and building the index are separate steps. | Each stage can be measured, saved and resumed on its own. |
 | 14 | 2026-12-22 | Every search returns its embedding time and search time. | Both pipelines are timed by the same code. |
+| 15 | 2026-12-22 | The model name comes from llama-server, not from the config. | It records what is really loaded. |
+| 16 | 2026-12-22 | No automatic retries for llama-server. | A local failure is a real problem and should be visible. Azure will need retries (Phase 4). |
 
 ## Open questions
 

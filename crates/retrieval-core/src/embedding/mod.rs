@@ -1,5 +1,6 @@
 //! Turning text into vectors.
 
+pub mod llama_server;
 pub mod mock;
 
 use async_trait::async_trait;

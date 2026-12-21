@@ -18,20 +18,24 @@ pub struct PipelineConfig {
 #[serde(tag = "provider", deny_unknown_fields)]
 pub enum EmbeddingConfig {
     #[serde(rename = "llama-server")]
-    LlamaServer {
-        url: String,
-        dimensions: usize,
-        /// Text the model expects before every document.
-        document_prefix: String,
-        /// Text the model expects before every query.
-        query_prefix: String,
-    },
+    LlamaServer(LlamaServerConfig),
     /// The endpoint and key come from environment variables, never from this file.
     #[serde(rename = "azure-openai")]
     AzureOpenAi {
         deployment: String,
         dimensions: usize,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlamaServerConfig {
+    pub url: String,
+    pub dimensions: usize,
+    /// Text the model expects before every document.
+    pub document_prefix: String,
+    /// Text the model expects before every query.
+    pub query_prefix: String,
 }
 
 /// The `kind` setting selects the variant.
@@ -57,7 +61,7 @@ pub enum FaissIndex {
 impl EmbeddingConfig {
     pub fn dimensions(&self) -> usize {
         match self {
-            EmbeddingConfig::LlamaServer { dimensions, .. } => *dimensions,
+            EmbeddingConfig::LlamaServer(config) => config.dimensions,
             EmbeddingConfig::AzureOpenAi { dimensions, .. } => *dimensions,
         }
     }
