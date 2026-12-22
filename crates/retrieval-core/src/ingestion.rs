@@ -135,7 +135,8 @@ fn check_or_create_manifest(manifest: &EmbeddingManifest, folder: &Path) -> Resu
     Ok(())
 }
 
-pub(crate) fn read_manifest(folder: &Path) -> Result<EmbeddingManifest, Error> {
+/// Reads what the vectors in an embeddings or index folder were made with.
+pub fn read_manifest(folder: &Path) -> Result<EmbeddingManifest, Error> {
     let path = folder.join(MANIFEST_FILE);
     let json = fs::read(&path).map_err(|e| Error::file(&path, e))?;
     serde_json::from_slice(&json).map_err(|e| Error::file(&path, e.into()))

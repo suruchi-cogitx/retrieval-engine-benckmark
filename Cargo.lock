@@ -1365,11 +1365,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "http-body-util",
  "retrieval-core",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
+ "tower",
 ]
 
 [[package]]
