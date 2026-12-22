@@ -1,37 +1,122 @@
-//! A small web server for trying out searches. Meant for short demos, not production.
+//! A retrieval server: users upload chunks into their own collections, which
+//! are embedded, indexed with TurboVec and searched. V1: one computer, shared
+//! through ngrok.
 
 mod api;
+mod collections;
 mod config;
+mod users;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
-use retrieval_core::ingestion;
-use retrieval_core::models::Chunk;
-use retrieval_core::pipeline::RetrievalPipeline;
-use sha2::{Digest, Sha256};
+use anyhow::{Context, Result, bail};
+use retrieval_core::collection::Fingerprint;
+use retrieval_core::embedding::{self, EmbeddingProvider};
 
 use api::AppState;
+use collections::Registry;
 use config::ServerConfig;
+
+/// Inside the data folder.
+const COLLECTIONS_FOLDER: &str = "collections";
+
+const USAGE: &str = "usage:
+  retrieval-server                     start the server
+  retrieval-server add-user <name>     add a user, or give an existing user a new key
+  retrieval-server remove-user <name>  remove a user and their key (their collections stay on disk)
+  retrieval-server list-users          show the users
+Changes to users take effect when the server is restarted.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = ServerConfig::load(Path::new("config/server.toml"))?;
-    // Checked first so a missing key stops the server at once.
-    let api_key = config::api_key()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => serve(config).await,
+        ["add-user", name] => add_user(&config, name),
+        ["remove-user", name] => remove_user(&config, name),
+        ["list-users"] => list_users(&config),
+        _ => bail!("{USAGE}"),
+    }
+}
 
-    let chunks = load_chunks(&config)?;
-    // Opened once, then shared by every search.
-    let pipeline = RetrievalPipeline::open(&config.pipeline, &config.index)
+fn add_user(config: &ServerConfig, name: &str) -> Result<()> {
+    let (key, replaced) = users::add_user(&config.data, name)?;
+    if replaced {
+        println!("User {name} has a new key. The old key no longer works once the server restarts.");
+    } else {
+        println!("Added user {name}.");
+    }
+    println!("API key: {key}");
+    println!("Give this key to {name} privately. It is not stored and cannot be shown again.");
+    Ok(())
+}
+
+fn remove_user(config: &ServerConfig, name: &str) -> Result<()> {
+    if users::remove_user(&config.data, name)? {
+        println!("Removed user {name}. Their key stops working when the server restarts.");
+        println!("Their collections are still in {}.", config.data.display());
+    } else {
+        println!("There is no user {name} in {}.", users::users_path(&config.data).display());
+    }
+    Ok(())
+}
+
+fn list_users(config: &ServerConfig) -> Result<()> {
+    let users = users::Users::load(&config.data)?;
+    if users.is_empty() {
+        println!("No users yet. Add one with: retrieval-server add-user <name>");
+    }
+    for user in users.list() {
+        println!("{}  (key created at Unix time {})", user.name, user.created_unix_seconds);
+    }
+    Ok(())
+}
+
+/// Opens every collection and starts answering requests.
+async fn serve(config: ServerConfig) -> Result<()> {
+    users::create_data_folder(&config.data)?;
+    // Kept until the server stops, so a second server cannot use the same folder.
+    let _lock = collections::lock_data_folder(&config.data)?;
+
+    let users = users::Users::load(&config.data)?;
+    if users.is_empty() {
+        println!("Warning: there are no users, so every request will be refused.");
+        println!("Add one with: cargo run -p retrieval-server -- add-user <name>");
+    }
+
+    // One provider for every collection. The model name comes from llama-server.
+    let embedding: Arc<dyn EmbeddingProvider> = Arc::from(
+        embedding::connect(&config.pipeline.embedding)
+            .await
+            .context("cannot connect to the embedding service")?,
+    );
+    println!(
+        "Embedding model: {} ({} dimensions), TurboVec {} bits",
+        embedding.model(),
+        embedding.dimensions(),
+        config.bits()
+    );
+    // Measured once: new collections store it, existing ones are compared with it.
+    let fingerprint = Fingerprint::measure(embedding.as_ref())
         .await
-        .with_context(|| format!("cannot open the index in {}", config.index.display()))?;
-    println!("Searching {} indexed chunks", pipeline.indexed_chunks());
+        .context("cannot measure the model fingerprint")?;
 
-    // Shown so you can give it to reviewers. Anyone who sees it can search.
-    println!("API key: {api_key}");
-    let state = Arc::new(AppState::new(pipeline, chunks, api_key));
+    let names: Vec<&str> = users.list().iter().map(|u| u.name.as_str()).collect();
+    let registry = Registry::open(
+        &config.data.join(COLLECTIONS_FOLDER),
+        &names,
+        embedding,
+        fingerprint,
+        config.fingerprint_min_similarity,
+        config.bits(),
+    );
+    let (ready, unavailable) = registry.counts();
+    println!("{} users, {ready} collections ready, {unavailable} unavailable", names.len());
+    let state = Arc::new(AppState::new(users, registry));
 
     // Only this computer can connect. ngrok runs here too and forwards outside requests.
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
@@ -42,21 +127,4 @@ async fn main() -> Result<()> {
 
     axum::serve(listener, api::router(state)).await?;
     Ok(())
-}
-
-/// Reads the chunk file, and checks that the index was built from this exact file.
-fn load_chunks(config: &ServerConfig) -> Result<Vec<Chunk>> {
-    let bytes = std::fs::read(&config.chunks)
-        .with_context(|| format!("cannot read {}", config.chunks.display()))?;
-    // Same fingerprint as `retrieval-bench`, which recorded it in the index.
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
-    let manifest = ingestion::read_manifest(&config.index)
-        .with_context(|| format!("cannot read the index in {}", config.index.display()))?;
-    ensure!(
-        manifest.dataset_sha256 == sha256,
-        "the index in {} was built from a different chunk file than {}",
-        config.index.display(),
-        config.chunks.display()
-    );
-    serde_json::from_slice(&bytes).with_context(|| format!("problem in {}", config.chunks.display()))
 }

@@ -1,25 +1,25 @@
-//! Reads the server settings and the API key.
+//! Reads the server settings.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use retrieval_core::config::PipelineConfig;
+use retrieval_core::config::{PipelineConfig, VectorStoreConfig};
 use serde::Deserialize;
 
-/// The environment variable that holds the key callers must send.
-pub const API_KEY_VARIABLE: &str = "RETRIEVAL_API_KEY";
-
-/// Short keys are easy to guess.
-const MIN_KEY_LENGTH: usize = 20;
+/// A lower threshold would let a different model through, so it is refused
+/// rather than accepted as a way around a compatibility failure.
+const LOWEST_ALLOWED_SIMILARITY: f64 = 0.9;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub port: u16,
-    /// Folder made by `retrieval-bench index`.
-    pub index: PathBuf,
-    /// The chunk file the index was built from.
-    pub chunks: PathBuf,
+    /// Holds the users file and the collections.
+    pub data: PathBuf,
+    /// A collection opens only if every fingerprint sentence, on both paths,
+    /// has at least this cosine similarity with the stored one.
+    pub fingerprint_min_similarity: f64,
+    /// The embedding provider and the TurboVec setting of new collections.
     pub pipeline: PipelineConfig,
 }
 
@@ -35,23 +35,26 @@ impl ServerConfig {
         // Port 0 would mean "any free port", so nobody would know where to connect.
         ensure!(config.port != 0, "port must not be 0");
         config.pipeline.validate()?;
+        ensure!(
+            matches!(config.pipeline.vector_store, VectorStoreConfig::Turbovec { .. }),
+            "collections use TurboVec: set pipeline.vector_store.kind = \"turbovec\""
+        );
+        let threshold = config.fingerprint_min_similarity;
+        ensure!(
+            (LOWEST_ALLOWED_SIMILARITY..=1.0).contains(&threshold),
+            "fingerprint_min_similarity must be between {LOWEST_ALLOWED_SIMILARITY} and 1, not {threshold}"
+        );
         Ok(config)
     }
-}
 
-/// Reads the key from the environment. Fails if it is missing or too short.
-pub fn api_key() -> Result<String> {
-    let key = std::env::var(API_KEY_VARIABLE)
-        .with_context(|| format!("set {API_KEY_VARIABLE} to the key callers must send"))?;
-    check_key(key)
-}
-
-fn check_key(key: String) -> Result<String> {
-    ensure!(
-        key.chars().count() >= MIN_KEY_LENGTH,
-        "{API_KEY_VARIABLE} must have at least {MIN_KEY_LENGTH} characters"
-    );
-    Ok(key)
+    /// TurboVec bits per dimension for new collections.
+    pub fn bits(&self) -> usize {
+        match self.pipeline.vector_store {
+            VectorStoreConfig::Turbovec { bits } => bits,
+            // `parse` accepts only TurboVec.
+            VectorStoreConfig::Faiss { .. } => unreachable!("checked when the config was read"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +68,8 @@ mod tests {
     fn real_config_is_valid() {
         let config = ServerConfig::parse(REAL).unwrap();
         assert_eq!(config.port, 8080);
+        assert_eq!(config.bits(), 4);
+        assert_eq!(config.fingerprint_min_similarity, 0.99);
     }
 
     #[test]
@@ -80,8 +85,18 @@ mod tests {
     }
 
     #[test]
-    fn short_key_is_rejected() {
-        assert!(check_key("too-short".into()).is_err());
-        assert!(check_key("a".repeat(MIN_KEY_LENGTH)).is_ok());
+    fn only_turbovec_is_accepted() {
+        let text = REAL.replace("kind = \"turbovec\"\nbits = 4", "kind = \"faiss\"\nindex = \"flat-ip\"");
+        assert_ne!(text, REAL);
+        assert!(ServerConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn fingerprint_check_cannot_be_switched_off() {
+        for value in ["0.0", "0.5", "1.01", "-1"] {
+            let text = REAL.replace("fingerprint_min_similarity = 0.99", &format!("fingerprint_min_similarity = {value}"));
+            assert_ne!(text, REAL);
+            assert!(ServerConfig::parse(&text).is_err(), "{value}");
+        }
     }
 }

@@ -1,15 +1,18 @@
-# Settings for the demo search server. Paths are relative to the main folder.
-# The API key is not here: it comes from the RETRIEVAL_API_KEY environment variable.
+# Settings for the retrieval server. Paths are relative to the main folder.
+# Users and their keys are managed with `retrieval-server add-user <name>`.
 
 port = 8080
 
-# Folder made by `retrieval-bench index --pipeline gemma-turbovec`.
-index = "artifacts/gemma-turbovec/indexes/turbovec-4bit"
+# Users, their key hashes and their collections. Created with permissions 0700.
+data = "data"
 
-# The chunk file the index was built from. Search results take their text from it.
-chunks = "chunks.json"
+# A collection opens only if the embedding model still gives the same vectors
+# for the fingerprint sentences: at least this cosine similarity for each one.
+# Must be between 0.9 and 1. Never lower it to get past a failed check.
+fingerprint_min_similarity = 0.99
 
-# Must match the settings the index was built with (see config/benchmark.toml).
+# Used for every collection. Must stay the same once collections exist:
+# a collection made with other settings will not open.
 [pipeline.embedding]
 provider = "llama-server"
 url = "http://127.0.0.1:8099"

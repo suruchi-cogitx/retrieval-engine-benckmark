@@ -2,6 +2,8 @@
 name = "retrieval-server"
 version = "0.1.0"
 edition = "2024"
+# std::fs::File::try_lock, which locks the data folder, is stable since Rust 1.89.
+rust-version = "1.89"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -14,5 +16,7 @@ tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "t
 toml = "1.2.3"
 
 [dev-dependencies]
+# Already used by retrieval-core; needed here for a test embedding provider.
+async-trait = "0.1.92"
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
