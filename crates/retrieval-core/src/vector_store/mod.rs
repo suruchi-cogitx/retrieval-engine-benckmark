@@ -3,6 +3,7 @@
 #[cfg(feature = "faiss")]
 pub mod faiss;
 pub mod turbovec;
+pub mod turbovec_ids;
 
 use std::fmt::Display;
 use std::fs;
@@ -81,6 +82,54 @@ pub trait VectorStore: Send + Sync {
 
     /// Writes the index and its chunk IDs into `folder`.
     fn save(&self, folder: &Path) -> Result<(), Error>;
+}
+
+/// One search result from an [`IdVectorStore`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IdSearchHit {
+    pub id: u64,
+    /// Higher is better. Only comparable with other scores from the same store and model.
+    pub score: f32,
+}
+
+/// An index of vectors that each keep a stable number ID.
+///
+/// Unlike [`VectorStore`], vectors can be removed, and `save` writes only the
+/// changes since the last save, to the store's own file.
+///
+/// Searching needs `&self` and changing needs `&mut self`. Code that shares one
+/// store between threads therefore puts it behind a read/write lock: many
+/// searches at once, or one change.
+pub trait IdVectorStore: Send + Sync {
+    fn dimensions(&self) -> usize;
+
+    /// Number of stored vectors.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn contains(&self, id: u64) -> bool;
+
+    /// Every stored ID, in no particular order.
+    fn ids(&self) -> Vec<u64>;
+
+    /// Adds vectors. `ids[i]` belongs to `vectors[i]`.
+    ///
+    /// All or nothing: an ID that is already stored, an ID repeated in the
+    /// batch or a bad vector rejects the whole batch and changes nothing.
+    fn add(&mut self, ids: &[u64], vectors: &[Vec<f32>]) -> Result<(), Error>;
+
+    /// Removes one vector. Returns `false` if the ID was not stored.
+    fn remove(&mut self, id: u64) -> bool;
+
+    /// Returns at most `top_k` results, best first.
+    fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<IdSearchHit>, Error>;
+
+    /// Makes every change since the last save durable.
+    /// Changes that were never saved are lost if the program stops.
+    fn save(&mut self) -> Result<(), Error>;
 }
 
 fn save_chunk_ids(folder: &Path, chunk_ids: &[String]) -> Result<(), Error> {

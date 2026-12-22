@@ -24,7 +24,7 @@
 | 20 | 2026-12-22 | Saved embeddings record the model, dimensions, prefix and dataset fingerprint. Any difference is an error. | Vectors from different models, prompts or datasets can never be mixed. |
 | 21 | 2026-12-22 | Each index keeps a copy of the embedding manifest, checked when it is opened. | An index can only be searched with the model that made it. |
 | 22 | 2026-12-22 | Each index setting has its own folder, such as `turbovec-4bit`. | 2-bit and 4-bit indexes can be compared without rebuilding. |
-| 23 | 2026-12-22 | Wait for the v2 dataset before embedding a full corpus. Use the 1,000-chunk sample until then. | In the original data, the top 10 results for LIN-Q0001 were ten copies of one template (scores 0.846 to 0.856). The expected chunk came sixth, by chance. |
+| 23 | 2026-12-22 | Wait for the v2 dataset before embedding a full corpus. Use the 1,000-chunk sample until then. Answered 2026-12-22: v2 (10,000 chunks, 209 draft questions) no longer has the duplicate templates. | In the original data, the top 10 results for LIN-Q0001 were ten copies of one template (scores 0.846 to 0.856). The expected chunk came sixth, by chance. |
 | 24 | 2026-12-22 | Build the FAISS store before the full Phase 3 run. | It needs neither the v2 dataset nor paid Azure calls. |
 | 25 | 2026-12-22 | FAISS is an optional Cargo feature, off by default. `faiss-next` is pinned to 0.6.0. | It needs a native library. An application that only uses TurboVec should not have to install it. |
 | 26 | 2026-12-22 | A higher score is always better. For `IndexFlatL2` the score is minus the squared distance. | FAISS returns distances for L2, where lower is better. One rule for every store avoids sorting mistakes. |
@@ -35,6 +35,15 @@
 | 31 | 2026-12-22 | The demo uses Gemma + TurboVec and the 1,000-chunk sample. It is not hosting for production. | Azure is not implemented yet, and the full corpus waits for the v2 dataset (decision 23). |
 | 32 | 2026-12-22 | At startup the server checks that the chunk file has the fingerprint recorded in the index. `read_manifest` in the core is now public for this. | Results must show the text the index was really built from. |
 | 33 | 2026-12-22 | When 4 searches are already running, the next one gets a "busy" error at once instead of waiting. | A waiting line would hide overload, and callers can simply try again. |
+| 34 | 2026-12-22 | The server's goal changes: external users upload chunks, the server embeds and stores them, and then searches them. Built in six phases: ID store, collections, server endpoints and users, page, v2 end-to-end test, merging the TurboVec wrappers. | Requested. Search over a fixed index alone does not serve external applications. |
+| 35 | 2026-12-22 | Each user's collection has its own folder and its own TurboVec index. There is no shared index with filtering. | A bug cannot return another user's chunks, search covers only that collection, and deleting a collection deletes a folder. |
+| 36 | 2026-12-22 | Chunk text and metadata are kept in an append-only JSONL log beside the index. There is no database. | Adding chunks stays cheap, restarts replay the log, and the deployment has nothing extra to run. |
+| 37 | 2026-12-22 | A new trait, `IdVectorStore`, for stores whose vectors keep a stable number ID. `TurbovecIdStore` implements it with TurboVec's `IdMapIndex`. `VectorStore` and `TurbovecStore` are unchanged. | Uploads need removal and incremental saves, which the positional store lacks. The bench keeps working. |
+| 38 | 2026-12-22 | `TurbovecIdStore` saves with TurboVec's `sync`, which appends only the changes. `create` never overwrites an existing file. | No full rewrite per upload. A crash during a save reopens the previous save. |
+| 39 | 2026-12-22 | The server assigns the number IDs. Clients never choose them. | TurboVec's ID hashing assumes the IDs are not chosen by an attacker. |
+| 40 | 2026-12-22 | Same chunk ID with new text: the content and vector are replaced. Same text with new metadata: only the metadata changes, without new embeddings. | Requested. Retrying an upload is safe, and no embedding is wasted. |
+| 41 | 2026-12-22 | Users and keys come from server commands to add users, rotate keys and revoke keys. Only key hashes are stored, in a file with `0600` permissions. Replaces `RETRIEVAL_API_KEY` in Phase 3. | Several external users need separate keys that can be withdrawn. A copied keys file reveals no key. |
+| 42 | 2026-12-22 | Merging the two TurboVec wrappers comes last (Phase 6) and keeps the bench interfaces. | It changes code that already works, so it waits until the new store has been proven. |
 
 ## Open questions
 
@@ -46,4 +55,7 @@
 - ~~`faiss-next` 0.6.0 is tested by its authors with FAISS 1.14, but 1.16.1 is installed.~~ Answered 2026-12-22: our FAISS tests pass with 1.16.1, for `IndexFlatIP` and `IndexFlatL2`. Other index types are still untested.
 - How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store now compiles and passes its tests (2026-12-22), but this decision is still open.
 - Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.
-- The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader.
+- The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader (Phase 5). Results on v2 are provisional while its questions are drafts.
+- Model fingerprint for collections: store the vector of a fixed test sentence and compare it at startup, plus an optional SHA-256 of the GGUF file? Decide in Phase 2.
+- When two uploads replace the same chunk at once, the later commit wins. Confirm in Phase 2.
+- TurboVec allows only one process to save to a file at a time. Phase 3 adds a lock file so that two server processes cannot use the same data folder.
