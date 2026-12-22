@@ -1,0 +1,22 @@
+# Settings for the demo search server. Paths are relative to the main folder.
+# The API key is not here: it comes from the RETRIEVAL_API_KEY environment variable.
+
+port = 8080
+
+# Folder made by `retrieval-bench index --pipeline gemma-turbovec`.
+index = "artifacts/gemma-turbovec/indexes/turbovec-4bit"
+
+# The chunk file the index was built from. Search results take their text from it.
+chunks = "chunks.json"
+
+# Must match the settings the index was built with (see config/benchmark.toml).
+[pipeline.embedding]
+provider = "llama-server"
+url = "http://127.0.0.1:8099"
+dimensions = 768
+document_prefix = "title: none | text: "
+query_prefix = "task: search result | query: "
+
+[pipeline.vector_store]
+kind = "turbovec"
+bits = 4

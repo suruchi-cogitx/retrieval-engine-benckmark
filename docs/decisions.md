@@ -29,6 +29,10 @@
 | 25 | 2026-12-22 | FAISS is an optional Cargo feature, off by default. `faiss-next` is pinned to 0.6.0. | It needs a native library. An application that only uses TurboVec should not have to install it. |
 | 26 | 2026-12-22 | A higher score is always better. For `IndexFlatL2` the score is minus the squared distance. | FAISS returns distances for L2, where lower is better. One rule for every store avoids sorting mistakes. |
 | 27 | 2026-12-22 | FAISS searches run one at a time, behind a lock. | `faiss-next` requires exclusive access to search. |
+| 28 | 2026-12-22 | A third crate, `retrieval-server`, serves a search demo over HTTP using `axum`. | Reviewers can try searches through ngrok. Web code stays out of the core and the benchmark. |
+| 29 | 2026-12-22 | The server only listens on 127.0.0.1. | ngrok runs on the same computer, so nothing else needs to connect directly. |
+| 30 | 2026-12-22 | Searches need a key from `RETRIEVAL_API_KEY`, at least 20 characters. The server will not start without one. | The ngrok address is public. |
+| 31 | 2026-12-22 | The demo uses Gemma + TurboVec and the 1,000-chunk sample. It is not hosting for production. | Azure is not implemented yet, and the full corpus waits for the v2 dataset (decision 23). |
 
 ## Open questions
 
@@ -37,7 +41,7 @@
 - Vector search currently runs on an async thread, so a slow search could delay other requests. Measure this in Phase 5 before moving it to a separate thread.
 
 - Does `faiss-next` 0.6.0 support `IndexPQFastScan`? Test in Phase 4.
-- `faiss-next` 0.6.0 is tested by its authors with FAISS 1.14, but 1.16.1 is installed. Our tests must confirm that they work together.
-- How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store has not been compiled or tested yet, and waits for this decision.
+- ~~`faiss-next` 0.6.0 is tested by its authors with FAISS 1.14, but 1.16.1 is installed.~~ Answered 2026-12-22: our FAISS tests pass with 1.16.1, for `IndexFlatIP` and `IndexFlatL2`. Other index types are still untested.
+- How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store now compiles and passes its tests (2026-12-22), but this decision is still open.
 - Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.
 - The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader.
