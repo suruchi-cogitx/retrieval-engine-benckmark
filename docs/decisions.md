@@ -60,6 +60,7 @@
 | 56 | 2026-12-22 | Fixed limits instead of quotas: at most 256 chunks per upload, 20,000 characters per text, 10,000 bytes of metadata per chunk, an 8 MiB body, 20 collections per user, a 300 s upload timeout and a 10 s search timeout. The `fingerprint_min_similarity` setting must be between 0.9 and 1. | Simple protection for V1. A lower threshold would let a different model through. |
 | 57 | 2026-12-22 | The server locks `data/server.lock` with `File::try_lock` (Rust 1.89 or later, declared as `rust-version`). A second server on the same folder stops at once. The operating system releases the lock when the process ends, even after a crash. | TurboVec allows only one process to save a file. Nothing extra to install, and no stale lock to clean up. |
 | 58 | 2026-12-22 | If creating a collection fails, its folder is removed again. The folder did not exist before, so it can only hold the unfinished creation. | A failed creation leaves nothing behind that would block the name. |
+| 59 | 2026-12-22 | llama-server for the server runs with `-np 4 -c 16384 -b 4096 -ub 4096`: 4 slots of 4,096 tokens. The previous `-np 16 -c 8192` gave 512 per slot, which 1,272 of the 10,000 v2 chunks exceed. The longest has 2,259 tokens with the prefix (`scripts/count_tokens.py`), and the model was trained on 262,144. Texts are never truncated: a text that is too long rejects its whole batch. | Every chunk is embedded whole, well within the trained context. A single batch must hold a whole text, so `-ub` must also cover the longest one. |
 
 ## Open questions
 
@@ -70,7 +71,7 @@
 - Does `faiss-next` 0.6.0 support `IndexPQFastScan`? Test in Phase 4.
 - ~~`faiss-next` 0.6.0 is tested by its authors with FAISS 1.14, but 1.16.1 is installed.~~ Answered 2026-12-22: our FAISS tests pass with 1.16.1, for `IndexFlatIP` and `IndexFlatL2`. Other index types are still untested.
 - How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store now compiles and passes its tests (2026-12-22), but this decision is still open.
-- Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.
+- ~~Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.~~ Answered 2026-12-22: no, 1,272 v2 chunks are longer; see decision 59. The original benchmark chunks (at most 157 words) fit.
 - The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader (Phase 5). Results on v2 are provisional while its questions are drafts.
 - Fingerprint threshold (decision 43): to be chosen from measurements with `retrieval-bench fingerprint`. It must sit above BF16 compared with quantised variants, and below the repeatability of one model and backend. For V1, 0.99 (decision 49); to be checked against measurements later.
 - ~~TurboVec allows only one process to save to a file at a time. Phase 3 adds a lock file so that two server processes cannot use the same data folder.~~ Answered 2026-12-22: decision 57.
