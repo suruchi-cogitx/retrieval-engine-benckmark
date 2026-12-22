@@ -96,6 +96,10 @@ impl EmbeddingProvider for LlamaServerProvider {
         &self.config.document_prefix
     }
 
+    fn query_prefix(&self) -> &str {
+        &self.config.query_prefix
+    }
+
     async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, Error> {
         let prefix = &self.config.document_prefix;
         let input = texts.iter().map(|text| format!("{prefix}{text}")).collect();

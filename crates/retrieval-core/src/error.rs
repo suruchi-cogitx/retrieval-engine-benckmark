@@ -21,6 +21,22 @@ pub enum Error {
         path: String,
         source: std::io::Error,
     },
+
+    /// Data sent by a caller breaks a rule, for example a chunk without text.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    /// The caller expected another version of a chunk. Version 0 means "does not exist".
+    #[error("chunk {chunk_id} has version {current}, not the expected {expected}")]
+    VersionConflict {
+        chunk_id: String,
+        expected: u64,
+        current: u64,
+    },
+
+    /// A collection that must not be used: made by another model, or its files disagree.
+    #[error("collection unavailable: {0}")]
+    Unavailable(String),
 }
 
 impl Error {

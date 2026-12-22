@@ -27,6 +27,11 @@ pub trait EmbeddingProvider: Send + Sync {
         ""
     }
 
+    /// Text added before every query. Recorded with collections, like the document prefix.
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
     /// Embeds a batch of documents. Returns one vector per text, in the same order.
     async fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, Error>;
 

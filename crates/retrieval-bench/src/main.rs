@@ -8,9 +8,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use retrieval_core::collection::{EmbeddingSettings, Fingerprint};
 use retrieval_core::config::PipelineConfig;
 use retrieval_core::pipeline::RetrievalPipeline;
 use retrieval_core::{embedding, ingestion};
+use serde::{Deserialize, Serialize};
 
 use config::BenchmarkConfig;
 use dataset::Dataset;
@@ -48,31 +50,108 @@ enum Command {
         pipeline: String,
         question: String,
     },
+    /// Embed the fixed fingerprint sentences and save the vectors
+    Fingerprint {
+        #[arg(long)]
+        pipeline: String,
+        /// File to create, for example artifacts/fingerprints/bf16-run1.json
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compare two saved fingerprints, sentence by sentence
+    CompareFingerprints { first: PathBuf, second: PathBuf },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = BenchmarkConfig::load(Path::new("config/benchmark.toml"))?;
+
+    match cli.command {
+        Command::Validate => load_dataset(&config).map(drop),
+        Command::Embed {
+            pipeline,
+            limit,
+            batch_size,
+        } => embed(&config, &load_dataset(&config)?, &pipeline, limit, batch_size).await,
+        Command::Index { pipeline } => index(&config, &load_dataset(&config)?, &pipeline),
+        Command::Search { pipeline, question } => {
+            search(&config, &load_dataset(&config)?, &pipeline, &question).await
+        }
+        Command::Fingerprint { pipeline, out } => fingerprint(&config, &pipeline, &out).await,
+        Command::CompareFingerprints { first, second } => compare_fingerprints(&first, &second),
+    }
+}
+
+/// The fingerprint commands do not need the dataset, so only the others load it.
+fn load_dataset(config: &BenchmarkConfig) -> Result<Dataset> {
     let dataset = Dataset::load(&config.dataset)?;
     println!(
         "Dataset is valid: {} chunks, {} questions",
         dataset.chunks.len(),
         dataset.questions.len()
     );
+    Ok(dataset)
+}
 
-    match cli.command {
-        Command::Validate => Ok(()),
-        Command::Embed {
-            pipeline,
-            limit,
-            batch_size,
-        } => embed(&config, &dataset, &pipeline, limit, batch_size).await,
-        Command::Index { pipeline } => index(&config, &dataset, &pipeline),
-        Command::Search { pipeline, question } => {
-            search(&config, &dataset, &pipeline, &question).await
-        }
+/// What `fingerprint` saves: the settings, so files of different models are recognised.
+#[derive(Serialize, Deserialize)]
+struct FingerprintFile {
+    embedding: EmbeddingSettings,
+    fingerprint: Fingerprint,
+}
+
+async fn fingerprint(config: &BenchmarkConfig, pipeline: &str, out: &Path) -> Result<()> {
+    ensure!(!out.exists(), "{} already exists", out.display());
+    let settings = pipeline_settings(config, pipeline)?;
+    let provider = embedding::connect(&settings.embedding).await?;
+    let file = FingerprintFile {
+        embedding: EmbeddingSettings::of(provider.as_ref()),
+        fingerprint: Fingerprint::measure(provider.as_ref()).await?,
+    };
+
+    if let Some(folder) = out.parent() {
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("cannot create {}", folder.display()))?;
     }
+    std::fs::write(out, serde_json::to_vec_pretty(&file)?)
+        .with_context(|| format!("cannot write {}", out.display()))?;
+    println!(
+        "Model: {}\nSaved {} sentences, as documents and as queries, to {}",
+        file.embedding.model,
+        file.fingerprint.sentences.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn compare_fingerprints(first: &Path, second: &Path) -> Result<()> {
+    let read = |path: &Path| -> Result<FingerprintFile> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("problem in {}", path.display()))
+    };
+    let (a, b) = (read(first)?, read(second)?);
+    println!("First:  {} ({})", a.embedding.model, first.display());
+    println!("Second: {} ({})", b.embedding.model, second.display());
+    if a.embedding != b.embedding {
+        println!("Note: the embedding settings differ.");
+    }
+
+    let similarity = a.fingerprint.compare(&b.fingerprint)?;
+    // 1 - similarity is easier to read than a row of nines.
+    println!("\n{:>22} {:>22}  sentence", "document (1 - cos)", "query (1 - cos)");
+    for (i, sentence) in a.fingerprint.sentences.iter().enumerate() {
+        let (d, q) = (similarity.documents[i], similarity.queries[i]);
+        println!(
+            "{d:.9} ({:>8.1e}) {q:.9} ({:>8.1e})  {sentence}",
+            1.0 - d,
+            1.0 - q
+        );
+    }
+    let lowest = similarity.lowest();
+    println!("\nLowest similarity: {lowest:.9} (1 - cos = {:.1e})", 1.0 - lowest);
+    Ok(())
 }
 
 async fn embed(

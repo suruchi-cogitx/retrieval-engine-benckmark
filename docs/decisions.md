@@ -44,6 +44,11 @@
 | 40 | 2026-12-22 | Same chunk ID with new text: the content and vector are replaced. Same text with new metadata: only the metadata changes, without new embeddings. | Requested. Retrying an upload is safe, and no embedding is wasted. |
 | 41 | 2026-12-22 | Users and keys come from server commands to add users, rotate keys and revoke keys. Only key hashes are stored, in a file with `0600` permissions. Replaces `RETRIEVAL_API_KEY` in Phase 3. | Several external users need separate keys that can be withdrawn. A copied keys file reveals no key. |
 | 42 | 2026-12-22 | Merging the two TurboVec wrappers comes last (Phase 6) and keeps the bench interfaces. | It changes code that already works, so it waits until the new store has been proven. |
+| 43 | 2026-12-22 | Each collection stores a behavioural fingerprint in `collection.json`: vectors of 5 fixed sentences, made through both `embed_documents` and `embed_query`, together with the model name, dimensions, both prefixes and the bit setting. A collection opens only if every sentence on both paths has a cosine similarity of at least a threshold. There is no GGUF checksum. | A changed model under the same name is caught, without relying on the path of the model file. |
+| 44 | 2026-12-22 | An incompatible or inconsistent collection cannot be opened at all, so it can never be searched or changed, and its files are left untouched. | The type system guarantees that it is unavailable. Nothing needs to remember to check a flag. |
+| 45 | 2026-12-22 | One log line per batch. Commit order: write the log line and flush it to disk, then change and save the index. On opening, an incomplete last line is cut off. If only the last batch is missing from the index, that batch is removed. Any other difference keeps the collection closed. | A batch is atomic, and recovery can only ever remove a batch that was never confirmed to anyone. |
+| 46 | 2026-12-22 | Versions come from one counter per collection and are never reused. Version 0 means "does not exist". An optional `expected_version` is checked under the write lock before the commit, and a conflict rejects the whole batch. Without it, the later commit wins. | Optimistic concurrency without holding a lock while embedding. A counter shared by the whole collection rules out the same version being reused after a delete (the ABA problem). |
+| 47 | 2026-12-22 | Embedding happens without a lock. The commit re-plans under the write lock and embeds again if another upload changed a text in the meantime, at most 3 attempts. | Searches and other uploads are never blocked by the embedding service. |
 
 ## Open questions
 
@@ -56,6 +61,5 @@
 - How should FAISS handle concurrent searches? The lock (decision 27) is provisional. The FAISS store now compiles and passes its tests (2026-12-22), but this decision is still open.
 - Do all chunks fit the 512-token limit of the previous llama-server settings? Check in Phase 3.
 - The dataset loader reads the original question CSV. v2 uses `ground_truth.json`, so it needs its own loader (Phase 5). Results on v2 are provisional while its questions are drafts.
-- Model fingerprint for collections: store the vector of a fixed test sentence and compare it at startup, plus an optional SHA-256 of the GGUF file? Decide in Phase 2.
-- When two uploads replace the same chunk at once, the later commit wins. Confirm in Phase 2.
+- Fingerprint threshold (decision 43): to be chosen from measurements with `retrieval-bench fingerprint`. It must sit above BF16 compared with quantised variants, and below the repeatability of one model and backend.
 - TurboVec allows only one process to save to a file at a time. Phase 3 adds a lock file so that two server processes cannot use the same data folder.
