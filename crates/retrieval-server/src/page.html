@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retrieval demo</title>
+<style>
+  :root { color-scheme: light dark; --muted: #6b7280; --border: #d1d5db; --accent: #2563eb; --error: #dc2626; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  .note { color: var(--muted); margin-top: 0; }
+  form { display: grid; gap: 0.75rem; margin: 1.5rem 0 0.5rem; }
+  label { font-weight: 600; display: grid; gap: 0.25rem; }
+  input, button { font: inherit; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; }
+  .row { display: flex; gap: 0.75rem; align-items: end; }
+  .row label:first-child { flex: 1; }
+  #top-k { width: 5rem; }
+  button { background: var(--accent); color: white; border-color: var(--accent); cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  #status { color: var(--muted); min-height: 1.5em; }
+  #status.error { color: var(--error); }
+  ol { padding-left: 1.5rem; }
+  li { margin-bottom: 1.25rem; }
+  .meta { font-size: 0.875rem; color: var(--muted); }
+  .text { white-space: pre-wrap; margin: 0.25rem 0 0; }
+</style>
+</head>
+<body>
+<h1>Retrieval demo</h1>
+<p class="note">
+  EmbeddingGemma2 + TurboVec. <span id="size">Demo data</span>: synthetic text with many
+  near-identical chunks, so these results do not show real retrieval quality.
+</p>
+
+<form id="search">
+  <label>API key <input id="key" type="password" autocomplete="off" required></label>
+  <div class="row">
+    <label>Question <input id="question" maxlength="500" required></label>
+    <label>Results <input id="top-k" type="number" min="1" max="20" value="10" required></label>
+    <button id="go">Search</button>
+  </div>
+</form>
+<p id="status" role="status"></p>
+<ol id="results"></ol>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+fetch("/health")
+  .then((response) => response.json())
+  .then((health) => {
+    $("size").textContent = `Demo data, ${health.indexed_chunks.toLocaleString()} chunks`;
+  })
+  .catch(() => {});
+
+$("search").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("go").disabled = true;
+  $("results").replaceChildren();
+  showStatus("Searching…");
+  try {
+    const response = await fetch("/search", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${$("key").value.trim()}`,
+      },
+      body: JSON.stringify({ question: $("question").value, top_k: Number($("top-k").value) }),
+    });
+    const reply = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showStatus(reply.error ?? `The server answered ${response.status}.`, true);
+      return;
+    }
+    showStatus(
+      `${reply.results.length} results. Embedding ${reply.embedding_ms.toFixed(1)} ms, ` +
+      `search ${reply.search_ms.toFixed(2)} ms.`
+    );
+    for (const result of reply.results) $("results").append(resultItem(result));
+  } catch {
+    showStatus("Cannot reach the server.", true);
+  } finally {
+    $("go").disabled = false;
+  }
+});
+
+function showStatus(message, isError = false) {
+  $("status").textContent = message;
+  $("status").classList.toggle("error", isError);
+}
+
+// Uses textContent, never innerHTML, so text inside a chunk can never run as code.
+function resultItem(result) {
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  meta.textContent = `score ${result.score.toFixed(3)} · ${result.chunk_id} · ${result.filename}`;
+  const text = document.createElement("p");
+  text.className = "text";
+  text.textContent = result.text;
+  const item = document.createElement("li");
+  item.append(meta, text);
+  return item;
+}
+</script>
+</body>
+</html>

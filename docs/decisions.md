@@ -33,6 +33,8 @@
 | 29 | 2026-12-22 | The server only listens on 127.0.0.1. | ngrok runs on the same computer, so nothing else needs to connect directly. |
 | 30 | 2026-12-22 | Searches need a key from `RETRIEVAL_API_KEY`, at least 20 characters. The server will not start without one. | The ngrok address is public. |
 | 31 | 2026-12-22 | The demo uses Gemma + TurboVec and the 1,000-chunk sample. It is not hosting for production. | Azure is not implemented yet, and the full corpus waits for the v2 dataset (decision 23). |
+| 32 | 2026-12-22 | At startup the server checks that the chunk file has the fingerprint recorded in the index. `read_manifest` in the core is now public for this. | Results must show the text the index was really built from. |
+| 33 | 2026-12-22 | When 4 searches are already running, the next one gets a "busy" error at once instead of waiting. | A waiting line would hide overload, and callers can simply try again. |
 
 ## Open questions
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use retrieval_core::models::Chunk;
@@ -21,6 +21,9 @@ const MAX_TOP_K: usize = 20;
 const DEFAULT_TOP_K: usize = 10;
 const MAX_SEARCHES_AT_ONCE: usize = 4;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The search page, built into the program so no extra file needs to be deployed.
+const PAGE: &str = include_str!("page.html");
 
 /// Everything the endpoints share. Created once at startup.
 pub struct AppState {
@@ -49,14 +52,20 @@ impl AppState {
 /// Connects each address to the function that answers it.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/", get(page))
         .route("/health", get(health))
         .route("/search", post(search))
         .with_state(state)
 }
 
+/// The page needs no key: it asks for one, and sends it with each search.
+async fn page() -> Html<&'static str> {
+    Html(PAGE)
+}
+
 /// Answers as long as the server is running. It needs no key.
-async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "status": "ok", "indexed_chunks": state.pipeline.indexed_chunks() }))
 }
 
 #[derive(Deserialize)]
@@ -297,6 +306,32 @@ mod tests {
         let _running = state.searches.try_acquire_many(MAX_SEARCHES_AT_ONCE as u32).unwrap();
         let (status, _) = post_search(state.clone(), Some(KEY), r#"{"question": "disk"}"#).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Sends a GET request and returns the status, content type and body.
+    async fn get_page(state: Arc<AppState>, path: &str) -> (StatusCode, String, String) {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = router(state).oneshot(request).await.unwrap();
+        let status = response.status();
+        let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap().to_owned();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, content_type, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn search_page_is_served_without_a_key() {
+        let (status, content_type, body) = get_page(state().await, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.starts_with("text/html"));
+        assert!(body.contains("<title>Retrieval demo</title>"));
+    }
+
+    #[tokio::test]
+    async fn health_reports_the_indexed_chunks() {
+        let (status, _, body) = get_page(state().await, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["indexed_chunks"], 3);
     }
 
     #[test]
