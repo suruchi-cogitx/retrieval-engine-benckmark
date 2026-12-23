@@ -10,5 +10,13 @@
 # Server data: users, key hashes and uploaded collections
 /data
 
+# Copy of the original 100,000-chunk dataset at the root (never committed)
+/README.md
+/chunks.json
+/chunks.json.gz
+/manifest.json
+/benchmark_questions.csv
+/benchmark_questions_with_chunk_ground_truth.csv
+
 # macOS
 .DS_Store

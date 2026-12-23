@@ -1,0 +1,38 @@
+[
+  {
+    "chunk_id": "returns-1",
+    "text": "Online orders can be returned within 30 days of delivery. Items must be unworn, with the original tags attached. Refunds go back to the original payment method within 5 working days of the return arriving at our warehouse.",
+    "source": "returns-policy.md",
+    "section": "Online returns"
+  },
+  {
+    "chunk_id": "returns-2",
+    "text": "Sale items bought in a shop can be exchanged for a different size within 14 days, but they cannot be refunded. Gift cards and personalised items cannot be returned at all.",
+    "source": "returns-policy.md",
+    "section": "Exceptions"
+  },
+  {
+    "chunk_id": "storage-1",
+    "text": "Keep frozen food at minus 18 degrees Celsius or colder. Food that has thawed in the fridge can be cooked and frozen again, but never refreeze raw meat that thawed at room temperature.",
+    "source": "food-safety.md",
+    "section": "Freezing"
+  },
+  {
+    "chunk_id": "linux-disk-1",
+    "text": "To find what is filling a disk, run du -sh /* to see the size of each top-level folder, then repeat inside the largest one. The df -h command shows how full each mounted file system is.",
+    "source": "linux-notes.md",
+    "section": "Disk space"
+  },
+  {
+    "chunk_id": "linux-memory-1",
+    "text": "The free -h command shows used and available memory. If swap use keeps growing, a process is probably using more memory than the machine has; top sorted by memory shows which one.",
+    "source": "linux-notes.md",
+    "section": "Memory"
+  },
+  {
+    "chunk_id": "care-1",
+    "text": "Wash wool jumpers by hand in cool water with a wool detergent. Do not wring them: press out the water in a towel and dry them flat, away from direct heat, so they keep their shape.",
+    "source": "garment-care.md",
+    "section": "Wool"
+  }
+]

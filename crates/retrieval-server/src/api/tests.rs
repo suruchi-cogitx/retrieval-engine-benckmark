@@ -185,6 +185,7 @@ async fn create_upload_and_search() {
     for timing in ["embedding_ms", "commit_ms", "total_ms"] {
         assert!(reply[timing].is_number(), "{timing}");
     }
+    assert_eq!(reply["collection_chunks"], 3);
 
     let (status, reply) = search_json(&s.state, &s.alice, "docs", "disk almost full", 2).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -196,6 +197,7 @@ async fn create_upload_and_search() {
     for timing in ["embedding_ms", "search_ms", "total_ms"] {
         assert!(reply[timing].is_number(), "{timing}");
     }
+    assert_eq!(reply["collection_chunks"], 3);
     // A chunk without metadata gets an empty object.
     let (_, reply) = search_json(&s.state, &s.alice, "docs", "red cotton shirt", 1).await;
     assert_eq!(reply["results"][0]["metadata"], json!({}));
@@ -495,6 +497,32 @@ async fn health_and_page_need_no_key() {
     let response = router(s.state.clone()).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/html"));
+}
+
+#[tokio::test]
+async fn sample_file_downloads_and_uploads() {
+    let s = setup("sample").await;
+    let request = Request::get("/sample-chunks.json").body(Body::empty()).unwrap();
+    let response = router(s.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("attachment"));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let sample: Vec<Map<String, Value>> = serde_json::from_slice(&bytes).unwrap();
+
+    // Converted as the page does: chunk_id and text, everything else is metadata.
+    let chunks: Vec<Value> = sample
+        .into_iter()
+        .map(|mut chunk| {
+            let chunk_id = chunk.remove("chunk_id").unwrap();
+            let text = chunk.remove("text").unwrap();
+            json!({ "chunk_id": chunk_id, "text": text, "metadata": chunk })
+        })
+        .collect();
+    create(&s.state, &s.alice, "sample").await;
+    let (status, reply) = upload_json(&s.state, &s.alice, "sample", json!(chunks)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["embedded"], 6);
+    assert_eq!(reply["collection_chunks"], 6);
 }
 
 #[test]

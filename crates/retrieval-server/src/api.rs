@@ -7,18 +7,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use retrieval_core::collection::{ChunkInput, ChunkResult, Collection};
+use retrieval_core::collection::{Change, ChunkInput, ChunkResult, Collection};
 use retrieval_core::error::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::collections::{CreateError, Lookup, MAX_COLLECTIONS_PER_USER, Registry};
+use crate::logging::{log_error, log_info, log_warn};
 use crate::users::{Users, check_name};
 
 const MAX_QUESTION_CHARS: usize = 500;
@@ -37,6 +39,8 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The page, built into the program so no extra file needs to be deployed.
 const PAGE: &str = include_str!("page.html");
+/// A tiny chunk file that testers can download and upload.
+const SAMPLE: &str = include_str!("sample-chunks.json");
 
 /// Everything the endpoints share. Created once at startup.
 pub struct AppState {
@@ -63,17 +67,51 @@ impl AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(page))
+        .route("/sample-chunks.json", get(sample))
         .route("/health", get(health))
         .route("/collections", get(list_collections).post(create_collection))
         .route("/collections/{name}/chunks", post(upload))
         .route("/collections/{name}/search", post(search))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Outermost, so even requests refused by the layers above are logged.
+        .layer(middleware::from_fn(log_request))
         .with_state(state)
+}
+
+/// One line per request: method, path, status and duration. The path is
+/// logged as sent, still percent-encoded, so it cannot break the log line.
+/// Headers, including the key, are never logged.
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let start = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status();
+    let elapsed = ms(start.elapsed());
+    if status.is_server_error() {
+        log_error!("request {method} {path} {} {elapsed:.1} ms", status.as_u16());
+    } else if status.is_client_error() {
+        log_warn!("request {method} {path} {} {elapsed:.1} ms", status.as_u16());
+    } else {
+        log_info!("request {method} {path} {} {elapsed:.1} ms", status.as_u16());
+    }
+    response
 }
 
 /// The page needs no key: it asks for one, and sends it with each request.
 async fn page() -> Html<&'static str> {
     Html(PAGE)
+}
+
+/// Served as a download, so the browser saves it instead of showing it.
+async fn sample() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"sample-chunks.json\""),
+        ],
+        SAMPLE,
+    )
 }
 
 /// Answers as long as the server is running. It needs no key, so it reveals
@@ -115,7 +153,9 @@ async fn create_collection(
         Err(CreateError::TooMany) => Err(ApiError::LimitReached(format!(
             "you already have the maximum of {MAX_COLLECTIONS_PER_USER} collections"
         ))),
-        Err(CreateError::Failed(error)) => Err(ApiError::internal("create", error)),
+        Err(CreateError::Failed(error)) => {
+            Err(ApiError::internal(&format!("create {user}/{}", request.name), error))
+        }
     }
 }
 
@@ -158,8 +198,11 @@ struct UploadReply {
     /// Number of texts that were embedded. Unchanged texts are not.
     embedded: usize,
     embedding_ms: f64,
+    /// Adding the vectors to the index and saving the index and chunk log.
     commit_ms: f64,
     total_ms: f64,
+    /// Chunks in the collection after the upload.
+    collection_chunks: usize,
 }
 
 /// Adds, replaces or updates chunks as one batch: all of them are stored, or
@@ -176,25 +219,47 @@ async fn upload(
     let Json(request) = body?;
     let collection = find(&state, user, &name)?;
     let inputs = upload_inputs(request)?;
+    let context = format!("upload {user}/{name}");
 
     // Checked last, so a rejected request never makes another upload wait.
     let _permit = state.uploads.try_acquire().map_err(|_| {
+        log_warn!("{context}: refused, another upload is running");
         ApiError::Busy("another upload is running; try again shortly")
     })?;
     // A timeout can only stop the upload while it is embedding: the commit has
     // no waiting in it, so it is never cut off halfway. Nothing is stored then.
     let report = tokio::time::timeout(UPLOAD_TIMEOUT, collection.upload(inputs))
         .await
-        .map_err(|_| ApiError::Timeout("the upload took too long; nothing was stored"))?
-        .map_err(|error| core_error("upload", error))?;
+        .map_err(|_| {
+            log_error!("{context}: timed out after {} s, nothing stored", UPLOAD_TIMEOUT.as_secs());
+            ApiError::Timeout("the upload took too long; nothing was stored")
+        })?
+        .map_err(|error| core_error(&context, error))?;
 
-    Ok(Json(UploadReply {
-        results: report.chunks,
+    let count = |change: Change| report.chunks.iter().filter(|c| c.change == change).count();
+    let reply = UploadReply {
         embedded: report.embedded,
         embedding_ms: ms(report.embedding_time),
         commit_ms: ms(report.commit_time),
         total_ms: ms(start.elapsed()),
-    }))
+        collection_chunks: collection.len().unwrap_or(0),
+        results: Vec::new(),
+    };
+    log_info!(
+        "{context}: chunks={} added={} replaced={} metadata_updated={} unchanged={} embedded={} \
+         embedding_ms={:.1} index_and_save_ms={:.1} total_ms={:.1} collection_chunks={}",
+        report.chunks.len(),
+        count(Change::Added),
+        count(Change::Replaced),
+        count(Change::MetadataUpdated),
+        count(Change::Unchanged),
+        reply.embedded,
+        reply.embedding_ms,
+        reply.commit_ms,
+        reply.total_ms,
+        reply.collection_chunks,
+    );
+    Ok(Json(UploadReply { results: report.chunks, ..reply }))
 }
 
 fn upload_inputs(request: UploadRequest) -> Result<Vec<ChunkInput>, ApiError> {
@@ -245,6 +310,8 @@ struct SearchReply {
     embedding_ms: f64,
     search_ms: f64,
     total_ms: f64,
+    /// Chunks that were searched.
+    collection_chunks: usize,
 }
 
 #[derive(Serialize)]
@@ -281,28 +348,34 @@ async fn search(
         )));
     }
     let collection = find(&state, user, &name)?;
+    let context = format!("search {user}/{name}");
 
     // An empty collection has nothing to find, so the embedding is not paid for.
-    if collection.is_empty().map_err(|error| core_error("search", error))? {
+    if collection.is_empty().map_err(|error| core_error(&context, error))? {
+        log_info!("{context}: collection is empty, nothing to search");
         return Ok(Json(SearchReply {
             results: Vec::new(),
             embedding_ms: 0.0,
             search_ms: 0.0,
             total_ms: ms(start.elapsed()),
+            collection_chunks: 0,
         }));
     }
 
     // Held until this function ends, which frees the place for the next search.
-    let _permit = state
-        .searches
-        .try_acquire()
-        .map_err(|_| ApiError::Busy("too many searches at once, try again shortly"))?;
+    let _permit = state.searches.try_acquire().map_err(|_| {
+        log_warn!("{context}: refused, {MAX_SEARCHES_AT_ONCE} searches already running");
+        ApiError::Busy("too many searches at once, try again shortly")
+    })?;
     let response = tokio::time::timeout(SEARCH_TIMEOUT, collection.search(question, top_k))
         .await
-        .map_err(|_| ApiError::Timeout("the search took too long"))?
-        .map_err(|error| core_error("search", error))?;
+        .map_err(|_| {
+            log_error!("{context}: timed out after {} s", SEARCH_TIMEOUT.as_secs());
+            ApiError::Timeout("the search took too long")
+        })?
+        .map_err(|error| core_error(&context, error))?;
 
-    Ok(Json(SearchReply {
+    let reply = SearchReply {
         results: response
             .hits
             .into_iter()
@@ -316,7 +389,19 @@ async fn search(
         embedding_ms: ms(response.embedding_time),
         search_ms: ms(response.search_time),
         total_ms: ms(start.elapsed()),
-    }))
+        collection_chunks: collection.len().unwrap_or(0),
+    };
+    // The question itself is not logged: it may be private.
+    log_info!(
+        "{context}: top_k={top_k} results={} best_score={} embedding_ms={:.1} search_ms={:.2} total_ms={:.1} collection_chunks={}",
+        reply.results.len(),
+        reply.results.first().map_or("-".to_owned(), |hit| format!("{:.3}", hit.score)),
+        reply.embedding_ms,
+        reply.search_ms,
+        reply.total_ms,
+        reply.collection_chunks,
+    );
+    Ok(Json(reply))
 }
 
 /// Accepts only `Authorization: Bearer <key>` with a known key, and returns its user.
@@ -345,18 +430,23 @@ fn find(state: &AppState, user: &str, name: &str) -> Result<Arc<Collection>, Api
 /// Turns a library error into a reply. Details that only the operator needs are
 /// printed in the server's terminal.
 fn core_error(action: &str, error: Error) -> ApiError {
+    // A failed upload never stores part of its batch, so callers are told so.
+    let nothing_stored = if action.starts_with("upload") { ", nothing was stored" } else { "" };
     match error {
-        Error::InvalidInput(message) => ApiError::BadRequest(message),
+        Error::InvalidInput(message) => {
+            log_warn!("{action}: rejected: {message}");
+            ApiError::BadRequest(message)
+        }
         Error::Embedding(message) => {
-            eprintln!("{action} failed: embedding: {message}");
-            ApiError::EmbeddingFailed(format!("embedding failed, nothing was stored: {message}"))
+            log_error!("{action}: embedding failed: {message}");
+            ApiError::EmbeddingFailed(format!("embedding failed{nothing_stored}: {message}"))
         }
         Error::Request(error) => {
-            eprintln!("{action} failed: embedding service: {error}");
-            ApiError::EmbeddingFailed("the embedding service did not answer; nothing was stored".into())
+            log_error!("{action}: the embedding service did not answer: {error}");
+            ApiError::EmbeddingFailed(format!("the embedding service did not answer{nothing_stored}"))
         }
         Error::Unavailable(message) => {
-            eprintln!("{action} failed: collection unavailable: {message}");
+            log_error!("{action}: collection unavailable: {message}");
             ApiError::Unavailable
         }
         Error::VersionConflict { .. } => ApiError::Conflict(error.to_string()),
@@ -391,7 +481,7 @@ enum ApiError {
 
 impl ApiError {
     fn internal(action: &str, cause: Error) -> Self {
-        eprintln!("{action} failed: {:#}", anyhow::Error::from(cause));
+        log_error!("{action}: failed: {:#}", anyhow::Error::from(cause));
         ApiError::Internal
     }
 }

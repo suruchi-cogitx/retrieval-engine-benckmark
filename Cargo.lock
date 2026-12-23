@@ -1365,6 +1365,7 @@ name = "retrieval-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "http-body-util",
  "retrieval-core",

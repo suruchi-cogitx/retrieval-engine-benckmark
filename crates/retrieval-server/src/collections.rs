@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use retrieval_core::collection::{Collection, Fingerprint};
 use retrieval_core::embedding::EmbeddingProvider;
 use retrieval_core::error::Error;
 
+use crate::logging::{log_error, log_info, log_warn};
 use crate::users::check_name;
 
 /// Limits the disk space and memory one user can take. Not a full quota system.
@@ -75,14 +77,18 @@ impl Registry {
         let mut slots = HashMap::new();
         for &user in users {
             for (name, folder) in collection_folders(&root.join(user)) {
+                let start = Instant::now();
                 let slot = match Collection::open(&folder, embedding.clone(), &fingerprint, min_similarity) {
                     Ok(collection) => {
                         let chunks = collection.len().unwrap_or(0);
-                        println!("Collection {user}/{name}: {chunks} chunks");
+                        log_info!(
+                            "collection {user}/{name} ready: {chunks} chunks, opened in {:.0} ms",
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
                         Slot::Ready(Arc::new(collection))
                     }
                     Err(error) => {
-                        eprintln!("Collection {user}/{name} is UNAVAILABLE and was left untouched: {error}");
+                        log_error!("collection {user}/{name} UNAVAILABLE and left untouched: {error}");
                         Slot::Unavailable
                     }
                 };
@@ -154,15 +160,16 @@ impl Registry {
             Ok(collection) => {
                 let collection = Arc::new(collection);
                 slots.insert(key, Slot::Ready(collection.clone()));
-                println!("Created collection {user}/{name}");
+                log_info!("collection {user}/{name} created");
                 Ok(collection)
             }
             Err(error) => {
+                log_error!("creating collection {user}/{name} failed: {error}");
                 // The folder did not exist before this call, so it is ours to remove.
                 if let Err(e) = fs::remove_dir_all(&folder)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
-                    eprintln!("cannot remove the unfinished collection {}: {e}", folder.display());
+                    log_error!("cannot remove the unfinished collection {}: {e}", folder.display());
                 }
                 Err(CreateError::Failed(error))
             }
@@ -187,7 +194,7 @@ fn collection_folders(user_folder: &Path) -> Vec<(String, PathBuf)> {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
-            eprintln!("cannot read {}: {e}", user_folder.display());
+            log_error!("cannot read {}: {e}", user_folder.display());
             return Vec::new();
         }
     };
@@ -199,7 +206,7 @@ fn collection_folders(user_folder: &Path) -> Vec<(String, PathBuf)> {
         }
         match entry.file_name().to_str().filter(|name| check_name(name).is_ok()) {
             Some(name) => folders.push((name.to_owned(), path)),
-            None => eprintln!("skipping {}: not a valid collection name", path.display()),
+            None => log_warn!("skipping {}: not a valid collection name", path.display()),
         }
     }
     folders.sort();

@@ -2,6 +2,9 @@
 //! are embedded, indexed with TurboVec and searched. V1: one computer, shared
 //! through ngrok.
 
+// First, so its macros can be used in the modules below.
+mod logging;
+
 mod api;
 mod collections;
 mod config;
@@ -18,6 +21,7 @@ use retrieval_core::embedding::{self, EmbeddingProvider};
 use api::AppState;
 use collections::Registry;
 use config::ServerConfig;
+use logging::{log_info, log_warn};
 
 /// Inside the data folder.
 const COLLECTIONS_FOLDER: &str = "collections";
@@ -84,8 +88,7 @@ async fn serve(config: ServerConfig) -> Result<()> {
 
     let users = users::Users::load(&config.data)?;
     if users.is_empty() {
-        println!("Warning: there are no users, so every request will be refused.");
-        println!("Add one with: cargo run -p retrieval-server -- add-user <name>");
+        log_warn!("there are no users, so every request will be refused; add one with: cargo run -p retrieval-server -- add-user <name>");
     }
 
     // One provider for every collection. The model name comes from llama-server.
@@ -94,16 +97,22 @@ async fn serve(config: ServerConfig) -> Result<()> {
             .await
             .context("cannot connect to the embedding service")?,
     );
-    println!(
-        "Embedding model: {} ({} dimensions), TurboVec {} bits",
+    log_info!(
+        "embedding model {} ({} dimensions), TurboVec {} bits",
         embedding.model(),
         embedding.dimensions(),
         config.bits()
     );
     // Measured once: new collections store it, existing ones are compared with it.
+    let start = std::time::Instant::now();
     let fingerprint = Fingerprint::measure(embedding.as_ref())
         .await
         .context("cannot measure the model fingerprint")?;
+    log_info!(
+        "fingerprint measured in {:.0} ms, threshold {}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        config.fingerprint_min_similarity
+    );
 
     let names: Vec<&str> = users.list().iter().map(|u| u.name.as_str()).collect();
     let registry = Registry::open(
@@ -115,7 +124,7 @@ async fn serve(config: ServerConfig) -> Result<()> {
         config.bits(),
     );
     let (ready, unavailable) = registry.counts();
-    println!("{} users, {ready} collections ready, {unavailable} unavailable", names.len());
+    log_info!("{} users, {ready} collections ready, {unavailable} unavailable", names.len());
     let state = Arc::new(AppState::new(users, registry));
 
     // Only this computer can connect. ngrok runs here too and forwards outside requests.
@@ -123,7 +132,7 @@ async fn serve(config: ServerConfig) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
-    println!("Listening on http://{address}");
+    log_info!("listening on http://{address}");
 
     axum::serve(listener, api::router(state)).await?;
     Ok(())

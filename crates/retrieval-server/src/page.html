@@ -3,97 +3,308 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Retrieval demo</title>
+<title>Retrieval server</title>
 <style>
   :root { color-scheme: light dark; --muted: #6b7280; --border: #d1d5db; --accent: #2563eb; --error: #dc2626; }
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
   h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  h2 { font-size: 1.125rem; margin: 2rem 0 0.5rem; }
   .note { color: var(--muted); margin-top: 0; }
-  form { display: grid; gap: 0.75rem; margin: 1.5rem 0 0.5rem; }
+  details { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; margin: 1rem 0; }
+  summary { font-weight: 600; cursor: pointer; }
+  details ol { margin: 0.5rem 0; }
+  details li { margin-bottom: 0.25rem; }
+  form { display: grid; gap: 0.75rem; }
   label { font-weight: 600; display: grid; gap: 0.25rem; }
-  input, button { font: inherit; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; }
-  .row { display: flex; gap: 0.75rem; align-items: end; }
-  .row label:first-child { flex: 1; }
+  input, select, button { font: inherit; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; }
+  .row { display: flex; gap: 0.75rem; align-items: end; flex-wrap: wrap; }
+  .row label.grow { flex: 1; min-width: 12rem; }
   #top-k { width: 5rem; }
   button { background: var(--accent); color: white; border-color: var(--accent); cursor: pointer; }
   button:disabled { opacity: 0.6; cursor: wait; }
-  #status { color: var(--muted); min-height: 1.5em; }
-  #status.error { color: var(--error); }
-  ol { padding-left: 1.5rem; }
-  li { margin-bottom: 1.25rem; }
-  .meta { font-size: 0.875rem; color: var(--muted); }
+  .status { color: var(--muted); min-height: 1.5em; margin: 0.5rem 0 0; }
+  .status.error { color: var(--error); }
+  table.metrics { border-collapse: collapse; margin: 0.5rem 0; font-size: 0.9375rem; }
+  table.metrics th, table.metrics td { text-align: left; padding: 0.2rem 1.25rem 0.2rem 0; border-bottom: 1px solid var(--border); }
+  table.metrics th { font-weight: normal; color: var(--muted); }
+  table.metrics td { font-variant-numeric: tabular-nums; }
+  #results { padding-left: 1.5rem; }
+  #results li { margin-bottom: 1.25rem; }
+  .meta { font-size: 0.875rem; color: var(--muted); overflow-wrap: anywhere; }
   .text { white-space: pre-wrap; margin: 0.25rem 0 0; }
+  code { font-size: 0.875rem; }
 </style>
 </head>
 <body>
-<h1>Retrieval demo</h1>
+<h1>Retrieval server</h1>
 <p class="note">
-  EmbeddingGemma2 + TurboVec. <span id="size">Demo data</span>: synthetic text with many
-  near-identical chunks, so these results do not show real retrieval quality.
+  EmbeddingGemma2 embeddings, TurboVec index. Your collections are private to your API key.
+  This is a test server: do not upload confidential data.
 </p>
 
-<form id="search">
-  <label>API key <input id="key" type="password" autocomplete="off" required></label>
+<details>
+  <summary>How to test (2 minutes)</summary>
+  <ol>
+    <li>Enter the API key you were given and press <em>Show my collections</em>.</li>
+    <li>Create a collection, for example <code>my-test</code>.</li>
+    <li>Download the <a href="/sample-chunks.json">sample file</a> (6 short chunks) and upload it.</li>
+    <li>Search, for example: <em>How long do I have to return an online order?</em> or
+      <em>How do I find what is filling my disk?</em></li>
+    <li>Upload the same file again: every chunk should be <em>unchanged</em>, with 0 texts embedded.</li>
+    <li>Optional: upload your own JSON file in the same format.</li>
+  </ol>
+  File format: a JSON list of chunks, each with a unique <code>chunk_id</code> and a <code>text</code>.
+  Any other fields are kept as metadata and shown with the results:
+  <pre><code>[
+  { "chunk_id": "returns-1", "text": "Online orders can be returned within 30 days…", "source": "returns-policy.md" },
+  { "chunk_id": "care-1", "text": "Wash wool jumpers by hand in cool water…", "source": "garment-care.md" }
+]</code></pre>
+</details>
+
+<h2>1. API key</h2>
+<form id="login">
   <div class="row">
-    <label>Question <input id="question" maxlength="500" required></label>
-    <label>Results <input id="top-k" type="number" min="1" max="20" value="10" required></label>
-    <button id="go">Search</button>
+    <label class="grow">API key <input id="key" type="password" autocomplete="off" required></label>
+    <button id="login-go">Show my collections</button>
   </div>
 </form>
-<p id="status" role="status"></p>
+<p id="login-status" class="status" role="status"></p>
+
+<h2>2. Collection</h2>
+<form id="create">
+  <div class="row">
+    <label class="grow">Your collections <select id="collection"></select></label>
+  </div>
+  <div class="row">
+    <label class="grow">New collection
+      <input id="new-name" maxlength="64" pattern="[a-z0-9_\-]+" placeholder="lowercase letters, digits, - and _" required>
+    </label>
+    <button id="create-go">Create</button>
+  </div>
+</form>
+<p id="create-status" class="status" role="status"></p>
+
+<h2>3. Upload chunks</h2>
+<p class="note">
+  Uploading the same chunks again is safe: unchanged chunks are skipped, and changed
+  metadata alone is not embedded again. Each batch of 128 chunks is stored completely or not at all.
+</p>
+<form id="upload">
+  <div class="row">
+    <label class="grow">Chunk file <input id="file" type="file" accept=".json,application/json" required></label>
+    <button id="upload-go">Upload</button>
+  </div>
+</form>
+<p id="upload-status" class="status" role="status"></p>
+<div id="upload-metrics"></div>
+
+<h2>4. Search</h2>
+<form id="search">
+  <div class="row">
+    <label class="grow">Question <input id="question" maxlength="500" required></label>
+    <label>Results <input id="top-k" type="number" min="1" max="20" value="10" required></label>
+    <button id="search-go">Search</button>
+  </div>
+</form>
+<p id="search-status" class="status" role="status"></p>
+<div id="search-metrics"></div>
 <ol id="results"></ol>
 
 <script>
 const $ = (id) => document.getElementById(id);
+// Chunks per upload request. The server accepts up to 256.
+const BATCH = 128;
 
-fetch("/health")
-  .then((response) => response.json())
-  .then((health) => {
-    $("size").textContent = `Demo data, ${health.indexed_chunks.toLocaleString()} chunks`;
-  })
-  .catch(() => {});
-
-$("search").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  $("go").disabled = true;
-  $("results").replaceChildren();
-  showStatus("Searching…");
+// Sends one request with the key. Returns the reply, or throws a readable message.
+async function call(method, path, body) {
+  const headers = {
+    "Authorization": `Bearer ${$("key").value.trim()}`,
+    // Lets requests through ngrok's free-plan warning page.
+    "ngrok-skip-browser-warning": "1",
+  };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
   try {
-    const response = await fetch("/search", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${$("key").value.trim()}`,
-      },
-      body: JSON.stringify({ question: $("question").value, top_k: Number($("top-k").value) }),
-    });
-    const reply = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      showStatus(reply.error ?? `The server answered ${response.status}.`, true);
-      return;
-    }
-    showStatus(
-      `${reply.results.length} results. Embedding ${reply.embedding_ms.toFixed(1)} ms, ` +
-      `search ${reply.search_ms.toFixed(2)} ms.`
-    );
-    for (const result of reply.results) $("results").append(resultItem(result));
+    response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
-    showStatus("Cannot reach the server.", true);
-  } finally {
-    $("go").disabled = false;
+    throw new Error("Cannot reach the server.");
   }
-});
-
-function showStatus(message, isError = false) {
-  $("status").textContent = message;
-  $("status").classList.toggle("error", isError);
+  const reply = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(reply.error ?? `The server answered ${response.status}.`);
+    error.status = response.status;
+    throw error;
+  }
+  return reply;
 }
 
-// Uses textContent, never innerHTML, so text inside a chunk can never run as code.
+function show(id, message, isError = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle("error", isError);
+}
+
+// A two-column table of [label, value] rows. Built with textContent, never
+// innerHTML, so nothing from the server can run as code.
+function metrics(id, rows) {
+  const table = document.createElement("table");
+  table.className = "metrics";
+  for (const [label, value] of rows) {
+    const row = table.insertRow();
+    const th = document.createElement("th");
+    th.textContent = label;
+    row.append(th);
+    row.insertCell().textContent = value;
+  }
+  $(id).replaceChildren(table);
+}
+
+const ms = (value) => value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${value.toFixed(value < 10 ? 2 : 1)} ms`;
+const count = (value) => value.toLocaleString();
+
+// Disables a button while its work runs, and reports any error.
+async function busy(buttonId, statusId, work) {
+  $(buttonId).disabled = true;
+  try {
+    await work();
+  } catch (error) {
+    show(statusId, error.message, true);
+  } finally {
+    $(buttonId).disabled = false;
+  }
+}
+
+function collection() {
+  const name = $("collection").value;
+  if (!name) throw new Error("Choose or create a collection first.");
+  return name;
+}
+
+async function loadCollections(select) {
+  const reply = await call("GET", "/collections");
+  const options = reply.collections.map((c) => {
+    const label = c.status === "ready" ? `${c.name} (${count(c.chunks)} chunks)` : `${c.name} (unavailable)`;
+    const option = new Option(label, c.name);
+    option.disabled = c.status !== "ready";
+    return option;
+  });
+  $("collection").replaceChildren(...options);
+  if (select) $("collection").value = select;
+  return reply.collections.length;
+}
+
+$("login").addEventListener("submit", (event) => {
+  event.preventDefault();
+  busy("login-go", "login-status", async () => {
+    const n = await loadCollections();
+    show("login-status", n ? `You have ${n} collection(s).` : "No collections yet: create one below.");
+  });
+});
+
+$("create").addEventListener("submit", (event) => {
+  event.preventDefault();
+  busy("create-go", "create-status", async () => {
+    const name = $("new-name").value.trim();
+    await call("POST", "/collections", { name });
+    await loadCollections(name);
+    show("create-status", `Created ${name}.`);
+  });
+});
+
+$("upload").addEventListener("submit", (event) => {
+  event.preventDefault();
+  $("upload-metrics").replaceChildren();
+  busy("upload-go", "upload-status", async () => {
+    const name = collection();
+    let chunks;
+    try {
+      chunks = JSON.parse(await $("file").files[0].text());
+    } catch {
+      throw new Error("The file is not valid JSON.");
+    }
+    if (!Array.isArray(chunks)) chunks = chunks.chunks;
+    if (!Array.isArray(chunks) || chunks.length === 0) throw new Error("The file needs a list of chunks.");
+
+    const totals = { added: 0, replaced: 0, metadata_updated: 0, unchanged: 0,
+      embedded: 0, embedding_ms: 0, commit_ms: 0, server_ms: 0, collection: 0 };
+    const batches = Math.ceil(chunks.length / BATCH);
+    const started = performance.now();
+    const showTotals = (done) => metrics("upload-metrics", [
+      ["Chunks sent", `${count(Math.min(done * BATCH, chunks.length))} of ${count(chunks.length)} (${done} of ${batches} batches)`],
+      ["Added / replaced", `${count(totals.added)} / ${count(totals.replaced)}`],
+      ["Metadata updated / unchanged", `${count(totals.metadata_updated)} / ${count(totals.unchanged)}`],
+      ["Texts embedded", count(totals.embedded)],
+      ["Embedding time", ms(totals.embedding_ms)],
+      ["Embedding speed", totals.embedding_ms > 0 ? `${(totals.embedded / (totals.embedding_ms / 1000)).toFixed(1)} texts/s` : "–"],
+      ["Indexing and saving", ms(totals.commit_ms)],
+      ["Server time", ms(totals.server_ms)],
+      ["Elapsed, with network", ms(performance.now() - started)],
+      ["Chunks in collection", count(totals.collection)],
+    ]);
+
+    for (let i = 0; i < batches; i++) {
+      const batch = chunks.slice(i * BATCH, (i + 1) * BATCH).map(({ chunk_id, text, ...metadata }) =>
+        ({ chunk_id, text, metadata }));
+      show("upload-status", `Uploading batch ${i + 1} of ${batches}…`);
+      let reply;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          reply = await call("POST", `/collections/${encodeURIComponent(name)}/chunks`, { chunks: batch });
+          break;
+        } catch (error) {
+          // Another user's upload is running: wait and try again.
+          if (error.status === 503 && error.message.includes("another upload") && attempt < 30) {
+            show("upload-status", `Batch ${i + 1} of ${batches}: waiting for another upload…`);
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            continue;
+          }
+          throw new Error(`Batch ${i + 1} of ${batches} failed and stored nothing ` +
+            `(earlier batches are stored; uploading again is safe): ${error.message}`);
+        }
+      }
+      for (const result of reply.results) totals[result.change] += 1;
+      totals.embedded += reply.embedded;
+      totals.embedding_ms += reply.embedding_ms;
+      totals.commit_ms += reply.commit_ms;
+      totals.server_ms += reply.total_ms;
+      totals.collection = reply.collection_chunks;
+      showTotals(i + 1);
+    }
+    show("upload-status", "Upload complete.");
+    await loadCollections(name);
+  });
+});
+
+$("search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  $("results").replaceChildren();
+  $("search-metrics").replaceChildren();
+  busy("search-go", "search-status", async () => {
+    const name = collection();
+    show("search-status", "Searching…");
+    const started = performance.now();
+    const reply = await call("POST", `/collections/${encodeURIComponent(name)}/search`, {
+      question: $("question").value,
+      top_k: Number($("top-k").value),
+    });
+    const roundTrip = performance.now() - started;
+    show("search-status", `${reply.results.length} results.`);
+    metrics("search-metrics", [
+      ["Question embedding", ms(reply.embedding_ms)],
+      ["Vector search", ms(reply.search_ms)],
+      ["Server time", ms(reply.total_ms)],
+      ["Round trip, with network", ms(roundTrip)],
+      ["Chunks searched", count(reply.collection_chunks)],
+      ["Best score", reply.results.length ? reply.results[0].score.toFixed(3) : "–"],
+    ]);
+    for (const result of reply.results) $("results").append(resultItem(result));
+  });
+});
+
 function resultItem(result) {
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = `score ${result.score.toFixed(3)} · ${result.chunk_id} · ${result.filename}`;
+  const fields = Object.entries(result.metadata).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+  meta.textContent = [`score ${result.score.toFixed(3)}`, result.chunk_id, ...fields].join(" · ");
   const text = document.createElement("p");
   text.className = "text";
   text.textContent = result.text;
