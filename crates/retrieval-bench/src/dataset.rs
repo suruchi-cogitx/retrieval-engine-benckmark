@@ -16,6 +16,8 @@ use crate::config::DatasetConfig;
 #[derive(Debug, Deserialize)]
 pub struct Question {
     pub question_id: String,
+    /// For example `linux` or `apparel`. Results are also reported per domain.
+    pub domain: String,
     pub question: String,
     /// The chunks that answer the question. The CSV separates them with `;`.
     #[serde(deserialize_with = "split_ids")]
@@ -118,6 +120,7 @@ fn parse_csv_questions(bytes: &[u8]) -> Result<Vec<Question>> {
 #[derive(Deserialize)]
 struct GroundTruthEntry {
     question_id: String,
+    domain: String,
     question: String,
     expected_relevant_chunk_ids: Vec<String>,
 }
@@ -128,6 +131,7 @@ fn parse_json_questions(bytes: &[u8]) -> Result<Vec<Question>> {
         .into_iter()
         .map(|entry| Question {
             question_id: entry.question_id,
+            domain: entry.domain,
             question: entry.question,
             expected_chunk_ids: entry.expected_relevant_chunk_ids,
         })
@@ -185,6 +189,7 @@ mod tests {
         }]"#;
         let questions = parse_questions(Path::new("ground_truth.json"), json.as_bytes()).unwrap();
         assert_eq!(questions[0].question_id, "Q1");
+        assert_eq!(questions[0].domain, "linux");
         assert_eq!(questions[0].expected_chunk_ids, ["A", "B"]);
     }
 
