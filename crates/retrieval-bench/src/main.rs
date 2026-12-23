@@ -19,6 +19,9 @@ use dataset::Dataset;
 
 #[derive(Parser)]
 struct Cli {
+    /// Settings file, for example config/benchmark-v2.toml
+    #[arg(long, global = true, default_value = "config/benchmark.toml")]
+    config: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -65,7 +68,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = BenchmarkConfig::load(Path::new("config/benchmark.toml"))?;
+    let config = BenchmarkConfig::load(&cli.config)?;
 
     match cli.command {
         Command::Validate => load_dataset(&config).map(drop),
@@ -167,7 +170,7 @@ async fn embed(
     println!("Model: {}", provider.model());
 
     let total = limit.unwrap_or(usize::MAX).min(dataset.chunks.len());
-    let folder = embeddings_folder(pipeline);
+    let folder = embeddings_folder(config, pipeline);
     let start = Instant::now();
     let added = ingestion::embed_chunks(
         provider.as_ref(),
@@ -213,7 +216,7 @@ fn index(config: &BenchmarkConfig, dataset: &Dataset, pipeline: &str) -> Result<
         &settings.vector_store,
         &dataset.chunks,
         &dataset.sha256,
-        &embeddings_folder(pipeline),
+        &embeddings_folder(config, pipeline),
         &folder,
     )?;
     println!(
@@ -262,8 +265,11 @@ fn pipeline_settings<'a>(config: &'a BenchmarkConfig, name: &str) -> Result<&'a 
         .with_context(|| format!("config/benchmark.toml has no pipeline {name}"))
 }
 
-fn embeddings_folder(pipeline: &str) -> PathBuf {
-    Path::new("artifacts").join(pipeline).join("embeddings")
+/// Shared with another pipeline when `embeddings_from` says so.
+fn embeddings_folder(config: &BenchmarkConfig, pipeline: &str) -> PathBuf {
+    Path::new("artifacts")
+        .join(config.embeddings_source(pipeline))
+        .join("embeddings")
 }
 
 fn index_folder(pipeline: &str, settings: &PipelineConfig) -> PathBuf {

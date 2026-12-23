@@ -14,6 +14,11 @@ pub struct BenchmarkConfig {
     pub top_k: usize,
     pub dataset: DatasetConfig,
     pub pipelines: BTreeMap<String, PipelineConfig>,
+    /// Pipelines that reuse another pipeline's saved embeddings, for example
+    /// the same model with a 2-bit index: pipeline name = source pipeline name.
+    /// Building an index still checks that the embeddings match the model.
+    #[serde(default)]
+    pub embeddings_from: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,7 +47,28 @@ impl BenchmarkConfig {
                 .validate()
                 .with_context(|| format!("pipeline {name}"))?;
         }
+        for (name, source) in &config.embeddings_from {
+            ensure!(
+                config.pipelines.contains_key(name),
+                "embeddings_from names pipeline {name}, which does not exist"
+            );
+            ensure!(
+                config.pipelines.contains_key(source),
+                "embeddings_from names pipeline {source}, which does not exist"
+            );
+            ensure!(
+                !config.embeddings_from.contains_key(source),
+                "{source} takes its embeddings from another pipeline, so {name} cannot use it"
+            );
+        }
         Ok(config)
+    }
+
+    /// The pipeline whose saved embeddings this pipeline uses: usually itself.
+    pub fn embeddings_source<'a>(&'a self, pipeline: &'a str) -> &'a str {
+        self.embeddings_from
+            .get(pipeline)
+            .map_or(pipeline, String::as_str)
     }
 }
 
@@ -57,6 +83,26 @@ mod tests {
     fn real_config_is_valid() {
         let config = BenchmarkConfig::parse(REAL).unwrap();
         assert_eq!(config.pipelines.len(), 2);
+    }
+
+    #[test]
+    fn real_v2_config_is_valid() {
+        let text = include_str!("../../../config/benchmark-v2.toml");
+        let config = BenchmarkConfig::parse(text).unwrap();
+        assert_eq!(config.dataset.expected_chunks, 10000);
+        assert!(config.pipelines.contains_key("gemma-v2"));
+        assert_eq!(config.embeddings_source("gemma-v2-2bit"), "gemma-v2");
+        assert_eq!(config.embeddings_source("gemma-v2"), "gemma-v2");
+    }
+
+    #[test]
+    fn embeddings_from_an_unknown_pipeline_is_rejected() {
+        let text = format!("{REAL}\n[embeddings_from]\ngemma-turbovec = \"missing\"\n");
+        let error = BenchmarkConfig::parse(&text).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "embeddings_from names pipeline missing, which does not exist"
+        );
     }
 
     #[test]

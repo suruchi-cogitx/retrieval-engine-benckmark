@@ -1,0 +1,41 @@
+# Benchmark on retrieval-dataset-v2. Use with: retrieval-bench --config config/benchmark-v2.toml
+# Paths are relative to the folder you run cargo from (the main folder).
+#
+# The questions are drafts (209 of a planned 500), so results are provisional.
+
+top_k = 10
+
+[dataset]
+chunks = "../retrieval-dataset-v2/chunks.json"
+expected_chunks = 10000
+questions = "../retrieval-dataset-v2/ground_truth.json"
+expected_questions = 209
+
+# Pipeline A on v2. Port 8100 is a separate llama-server for the benchmark,
+# so the server's llama-server on 8099, which testers use, is never loaded.
+[pipelines.gemma-v2.embedding]
+provider = "llama-server"
+url = "http://127.0.0.1:8100"
+dimensions = 768
+document_prefix = "title: none | text: "
+query_prefix = "task: search result | query: "
+
+[pipelines.gemma-v2.vector_store]
+kind = "turbovec"
+bits = 4
+
+# The same model with a 2-bit index. It reuses gemma-v2's saved embeddings
+# (see [embeddings_from]), so the chunks are embedded only once.
+[pipelines.gemma-v2-2bit.embedding]
+provider = "llama-server"
+url = "http://127.0.0.1:8100"
+dimensions = 768
+document_prefix = "title: none | text: "
+query_prefix = "task: search result | query: "
+
+[pipelines.gemma-v2-2bit.vector_store]
+kind = "turbovec"
+bits = 2
+
+[embeddings_from]
+gemma-v2-2bit = "gemma-v2"

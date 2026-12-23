@@ -3,14 +3,16 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use retrieval_core::models::Chunk;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
 use crate::config::DatasetConfig;
 
-/// One row of the ground-truth CSV. Columns not listed here are ignored.
+/// One question with the chunks that answer it. Read from the original
+/// dataset's CSV or from v2's `ground_truth.json`.
+/// Columns and fields not listed here are ignored.
 #[derive(Debug, Deserialize)]
 pub struct Question {
     pub question_id: String,
@@ -35,7 +37,7 @@ impl Dataset {
             sha256: format!("{:x}", Sha256::digest(&chunk_bytes)),
             chunks: parse_chunks(&chunk_bytes)
                 .with_context(|| format!("problem in {}", config.chunks.display()))?,
-            questions: parse_questions(&read(&config.questions)?)
+            questions: parse_questions(&config.questions, &read(&config.questions)?)
                 .with_context(|| format!("problem in {}", config.questions.display()))?,
         };
         dataset.validate(config.expected_chunks, config.expected_questions)?;
@@ -93,12 +95,43 @@ fn parse_chunks(json: &[u8]) -> Result<Vec<Chunk>> {
     Ok(serde_json::from_slice(json)?)
 }
 
-fn parse_questions(bytes: &[u8]) -> Result<Vec<Question>> {
+/// The file extension decides the format: `.csv` for the original dataset,
+/// `.json` for v2.
+fn parse_questions(path: &Path, bytes: &[u8]) -> Result<Vec<Question>> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("csv") => parse_csv_questions(bytes),
+        Some("json") => parse_json_questions(bytes),
+        _ => bail!("the question file must end in .csv or .json"),
+    }
+}
+
+fn parse_csv_questions(bytes: &[u8]) -> Result<Vec<Question>> {
     let mut questions = Vec::new();
     for row in csv::Reader::from_reader(bytes).deserialize() {
         questions.push(row?);
     }
     Ok(questions)
+}
+
+/// One entry of v2's `ground_truth.json`. The expected chunks are already a
+/// list, under another name than in the CSV.
+#[derive(Deserialize)]
+struct GroundTruthEntry {
+    question_id: String,
+    question: String,
+    expected_relevant_chunk_ids: Vec<String>,
+}
+
+fn parse_json_questions(bytes: &[u8]) -> Result<Vec<Question>> {
+    let entries: Vec<GroundTruthEntry> = serde_json::from_slice(bytes)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| Question {
+            question_id: entry.question_id,
+            question: entry.question,
+            expected_chunk_ids: entry.expected_relevant_chunk_ids,
+        })
+        .collect())
 }
 
 fn split_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -128,7 +161,7 @@ mod tests {
         let dataset = Dataset {
             sha256: String::new(),
             chunks: parse_chunks(chunks.as_bytes())?,
-            questions: parse_questions(questions.as_bytes())?,
+            questions: parse_csv_questions(questions.as_bytes())?,
         };
         dataset.validate(2, 1)?;
         Ok(dataset)
@@ -140,6 +173,25 @@ mod tests {
         assert_eq!(dataset.chunks[1].text, "swap is low");
         assert_eq!(dataset.questions[0].question, "Disk, or swap?");
         assert_eq!(dataset.questions[0].expected_chunk_ids, ["A", "B"]);
+    }
+
+    #[test]
+    fn v2_ground_truth_is_loaded() {
+        // A shortened v2 entry: fields the bench does not use are ignored.
+        let json = r#"[{
+            "question_id": "Q1", "domain": "linux", "question": "Disk, or swap?",
+            "question_type": "exact_value", "expected_relevant_chunk_ids": ["A", "B"],
+            "evidence_groups": [], "hard_distractors": []
+        }]"#;
+        let questions = parse_questions(Path::new("ground_truth.json"), json.as_bytes()).unwrap();
+        assert_eq!(questions[0].question_id, "Q1");
+        assert_eq!(questions[0].expected_chunk_ids, ["A", "B"]);
+    }
+
+    #[test]
+    fn unknown_question_format_is_rejected() {
+        let error = parse_questions(Path::new("questions.txt"), b"").unwrap_err();
+        assert_eq!(error.to_string(), "the question file must end in .csv or .json");
     }
 
     #[test]
