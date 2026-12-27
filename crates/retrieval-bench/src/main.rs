@@ -2,6 +2,7 @@ mod config;
 mod dataset;
 mod evaluation;
 mod load;
+mod resources;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -9,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use resources::ResourceOptions;
 use retrieval_core::collection::{EmbeddingSettings, Fingerprint};
-use retrieval_core::config::PipelineConfig;
+use retrieval_core::config::{EmbeddingConfig, PipelineConfig};
 use retrieval_core::ingestion::EmbeddingManifest;
 use retrieval_core::pipeline::RetrievalPipeline;
 use retrieval_core::{embedding, ingestion};
@@ -62,6 +64,11 @@ enum Command {
     Evaluate {
         #[arg(long)]
         pipeline: String,
+        /// Also measure CPU, memory and GPU, and save them under artifacts/PIPELINE/resources
+        #[arg(long)]
+        resources: bool,
+        #[command(flatten)]
+        measure: ResourceOptions,
     },
     /// Search with several workers at once and measure throughput and latency
     Load {
@@ -76,6 +83,21 @@ enum Command {
         /// Evaluation to compare the rankings with. Default: the newest for this pipeline
         #[arg(long)]
         compare: Option<PathBuf>,
+        /// Also measure CPU, memory and GPU, and save them under artifacts/PIPELINE/resources
+        #[arg(long)]
+        resources: bool,
+        #[command(flatten)]
+        measure: ResourceOptions,
+    },
+    /// Print one reading of CPU, memory and GPU, or sample for --seconds and save the samples
+    Resources {
+        #[arg(long)]
+        pipeline: String,
+        /// Sample for this many seconds, without a baseline (for measuring idle). 0: one reading
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+        #[command(flatten)]
+        measure: ResourceOptions,
     },
     /// Embed the fixed fingerprint sentences and save the vectors
     Fingerprint {
@@ -105,18 +127,42 @@ async fn main() -> Result<()> {
         Command::Search { pipeline, question } => {
             search(&config, &load_dataset(&config)?, &pipeline, &question).await
         }
-        Command::Evaluate { pipeline } => {
-            evaluate(&config, &cli.config, &load_dataset(&config)?, &pipeline).await
+        Command::Evaluate {
+            pipeline,
+            resources,
+            measure,
+        } => {
+            let dataset = load_dataset(&config)?;
+            let measure = resources.then_some(&measure);
+            evaluate(&config, &cli.config, &dataset, &pipeline, measure).await
         }
         Command::Load {
             pipeline,
             workers,
             seconds,
             compare,
+            resources,
+            measure,
         } => {
             let dataset = load_dataset(&config)?;
-            load_test(&config, &cli.config, &dataset, &pipeline, workers, seconds, compare).await
+            let measure = resources.then_some(&measure);
+            load_test(
+                &config,
+                &cli.config,
+                &dataset,
+                &pipeline,
+                workers,
+                seconds,
+                compare,
+                measure,
+            )
+            .await
         }
+        Command::Resources {
+            pipeline,
+            seconds,
+            measure,
+        } => resources_command(&config, &pipeline, seconds, &measure).await,
         Command::Fingerprint { pipeline, out } => fingerprint(&config, &pipeline, &out).await,
         Command::CompareFingerprints { first, second } => compare_fingerprints(&first, &second),
     }
@@ -301,21 +347,35 @@ async fn evaluate(
     config_path: &Path,
     dataset: &Dataset,
     name: &str,
+    measure: Option<&ResourceOptions>,
 ) -> Result<()> {
     ensure!(!dataset.questions.is_empty(), "the dataset has no questions");
     let settings = pipeline_settings(config, name)?;
+    // Started first, so a missing tool or llama-server stops the run before it begins.
+    let mut monitor = match measure {
+        Some(options) => Some(start_monitor(config, name, options)?),
+        None => None,
+    };
     let (pipeline, manifest) = open_checked(settings, dataset, name).await?;
     let top_k = config.top_k;
     println!(
-        "Evaluating {name} ({}): {} questions, {} indexed chunks, top_k {top_k}",
+        "Evaluating {name} ({}): {} questions, {} indexed chunks, top_k {top_k}, {} build",
         settings.vector_store.name(),
         dataset.questions.len(),
-        pipeline.indexed_chunks()
+        pipeline.indexed_chunks(),
+        resources::BUILD
     );
 
+    // The baseline comes before the warm-up, so the warm-up's GPU use is not in it.
+    if let Some(monitor) = monitor.as_mut() {
+        measured_baseline(monitor, "evaluate").await?;
+    }
     // The first request after llama-server starts is much slower (about 170 ms
     // against 20 ms), so one search is made first and not counted.
     pipeline.search(&dataset.questions[0].question, top_k).await?;
+    if let Some(monitor) = monitor.as_mut() {
+        monitor.open_stage("evaluate")?;
+    }
 
     let mut results = Vec::with_capacity(dataset.questions.len());
     for question in &dataset.questions {
@@ -341,6 +401,9 @@ async fn evaluate(
         eprint!("\r{} of {} questions", results.len(), dataset.questions.len());
     }
     eprintln!();
+    if let Some(monitor) = monitor.as_mut() {
+        monitor.end()?;
+    }
 
     let report = Report::new(&results, top_k);
     print_report(&report, top_k);
@@ -368,6 +431,7 @@ async fn evaluate(
         "config": config_path,
         "index": settings.vector_store.name(),
         "model": manifest.model,
+        "build": resources::BUILD,
         "indexed_chunks": pipeline.indexed_chunks(),
         "dataset_sha256": dataset.sha256,
         "top_k": top_k,
@@ -383,6 +447,9 @@ async fn evaluate(
         .with_context(|| format!("cannot create {}", out.display()))?;
     writer.write_all(&serde_json::to_vec_pretty(&file)?)?;
     println!("\nSaved every question's results to {}", out.display());
+    if let Some(monitor) = monitor {
+        finish_measured(monitor, name, "evaluate")?;
+    }
     Ok(())
 }
 
@@ -403,6 +470,7 @@ async fn open_checked(
     Ok((RetrievalPipeline::open(settings, &folder).await?, manifest))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_test(
     config: &BenchmarkConfig,
     config_path: &Path,
@@ -411,6 +479,7 @@ async fn load_test(
     workers: usize,
     seconds: u64,
     compare: Option<PathBuf>,
+    measure: Option<&ResourceOptions>,
 ) -> Result<()> {
     ensure!(workers > 0, "at least 1 worker is needed");
     ensure!(seconds > 0, "the test must last at least 1 second");
@@ -445,6 +514,10 @@ async fn load_test(
         None => None,
     };
 
+    let mut monitor = match measure {
+        Some(options) => Some(start_monitor(config, name, options)?),
+        None => None,
+    };
     let (pipeline, manifest) = open_checked(settings, dataset, name).await?;
     let questions: Vec<load::Question> = dataset
         .questions
@@ -455,11 +528,17 @@ async fn load_test(
         })
         .collect();
     println!(
-        "Load test {name} ({}): {workers} workers for {seconds} s, top_k {top_k}, {} questions",
+        "Load test {name} ({}): {workers} workers for {seconds} s, top_k {top_k}, {} questions, {} build",
         settings.vector_store.name(),
-        questions.len()
+        questions.len(),
+        resources::BUILD
     );
 
+    // The stage includes the one warm-up search per worker that load::run makes first.
+    if let Some(monitor) = monitor.as_mut() {
+        measured_baseline(monitor, "load").await?;
+        monitor.open_stage("load")?;
+    }
     let (requests, elapsed) = load::run(
         Arc::new(pipeline),
         Arc::new(questions),
@@ -468,6 +547,9 @@ async fn load_test(
         top_k,
     )
     .await?;
+    if let Some(monitor) = monitor.as_mut() {
+        monitor.end()?;
+    }
     let summary = load::summarize(&requests, workers, elapsed);
 
     println!(
@@ -520,6 +602,7 @@ async fn load_test(
         "config": config_path,
         "index": settings.vector_store.name(),
         "model": manifest.model,
+        "build": resources::BUILD,
         "dataset_sha256": dataset.sha256,
         "top_k": top_k,
         "timeout_seconds": load::TIMEOUT.as_secs(),
@@ -536,6 +619,92 @@ async fn load_test(
         .with_context(|| format!("cannot create {}", out.display()))?;
     writer.write_all(&serde_json::to_vec_pretty(&file)?)?;
     println!("Saved every request to {}", out.display());
+    if let Some(monitor) = monitor {
+        finish_measured(monitor, name, &format!("load-{workers}w"))?;
+    }
+    Ok(())
+}
+
+/// The bench llama-server's port, from the pipeline's URL.
+fn bench_port(config: &BenchmarkConfig, name: &str) -> Result<u16> {
+    match &pipeline_settings(config, name)?.embedding {
+        EmbeddingConfig::LlamaServer(settings) => resources::port_of(&settings.url),
+        _ => bail!("resource measurement needs a llama-server pipeline; {name} is not one"),
+    }
+}
+
+fn start_monitor(
+    config: &BenchmarkConfig,
+    name: &str,
+    options: &ResourceOptions,
+) -> Result<resources::Monitor> {
+    warn_if_debug();
+    let probe = resources::Probe::new(options, bench_port(config, name)?)?;
+    resources::print_probe(&probe);
+    println!();
+    Ok(resources::Monitor::start(probe))
+}
+
+/// Debug builds are many times slower in the bench's own code (decision 70).
+fn warn_if_debug() {
+    if resources::BUILD == "debug" {
+        eprintln!(
+            "Warning: this is a debug build. Its timings and the bench's CPU use cannot be \
+             compared with release runs; use cargo run --release."
+        );
+    }
+}
+
+async fn measured_baseline(monitor: &mut resources::Monitor, stage: &str) -> Result<()> {
+    eprintln!(
+        "Idle baseline: {} s, keep the machine quiet",
+        resources::BASELINE.as_secs()
+    );
+    monitor.baseline(stage).await
+}
+
+fn finish_measured(monitor: resources::Monitor, name: &str, command: &str) -> Result<()> {
+    let report = monitor.finish()?;
+    resources::print_stages(&report);
+    save_resources(name, command, &report)
+}
+
+/// `resources`: one reading, or idle sampling for `seconds`.
+async fn resources_command(
+    config: &BenchmarkConfig,
+    name: &str,
+    seconds: u64,
+    options: &ResourceOptions,
+) -> Result<()> {
+    warn_if_debug();
+    let probe = resources::Probe::new(options, bench_port(config, name)?)?;
+    if seconds == 0 {
+        let sample = probe.read(Instant::now(), true, "snapshot".into());
+        resources::print_snapshot(&probe, &sample);
+        return Ok(());
+    }
+    resources::print_probe(&probe);
+    let mut monitor = resources::Monitor::start(probe);
+    monitor.open_stage("idle")?;
+    eprintln!("\nSampling for {seconds} s: keep the machine idle");
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    finish_measured(monitor, name, "idle")
+}
+
+/// Every run is kept, never overwritten.
+fn save_resources(pipeline: &str, command: &str, report: &resources::Report) -> Result<()> {
+    let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let folder = Path::new("artifacts").join(pipeline).join("resources");
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("cannot create {}", folder.display()))?;
+    let out = folder.join(format!("{created}-{command}.json"));
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out)
+        .with_context(|| format!("cannot create {}", out.display()))?;
+    writer.write_all(&serde_json::to_vec_pretty(report)?)?;
+    println!("\nSaved the resource samples to {}", out.display());
     Ok(())
 }
 
