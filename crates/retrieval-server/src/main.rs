@@ -118,14 +118,14 @@ async fn serve(config: ServerConfig) -> Result<()> {
     let registry = Registry::open(
         &config.data.join(COLLECTIONS_FOLDER),
         &names,
-        embedding,
+        embedding.clone(),
         fingerprint,
         config.fingerprint_min_similarity,
         config.bits(),
     );
     let (ready, unavailable) = registry.counts();
     log_info!("{} users, {ready} collections ready, {unavailable} unavailable", names.len());
-    let state = Arc::new(AppState::new(users, registry));
+    let state = Arc::new(AppState::new(users, registry, embedding));
 
     // Only this computer can connect. ngrok runs here too and forwards outside requests.
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));

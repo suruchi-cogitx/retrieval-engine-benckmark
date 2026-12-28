@@ -3,13 +3,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
 use retrieval_core::collection::Fingerprint;
+use retrieval_core::config::LlamaServerConfig;
 use retrieval_core::embedding::EmbeddingProvider;
+use retrieval_core::embedding::llama_server::LlamaServerProvider;
 use retrieval_core::embedding::mock::MockEmbeddingProvider;
 use tower::ServiceExt;
 
@@ -73,12 +76,15 @@ impl Drop for TestFolder {
 
 /// What `serve` does at startup, with the test provider.
 async fn start(data: &Path) -> Arc<AppState> {
+    start_with(data, Arc::new(TestProvider(MockEmbeddingProvider::new(DIMENSIONS)))).await
+}
+
+async fn start_with(data: &Path, provider: Arc<dyn EmbeddingProvider>) -> Arc<AppState> {
     let users = Users::load(data).unwrap();
-    let provider: Arc<dyn EmbeddingProvider> = Arc::new(TestProvider(MockEmbeddingProvider::new(DIMENSIONS)));
     let fingerprint = Fingerprint::measure(provider.as_ref()).await.unwrap();
     let names: Vec<&str> = users.list().iter().map(|u| u.name.as_str()).collect();
-    let registry = Registry::open(&data.join("collections"), &names, provider, fingerprint, 0.99, 4);
-    Arc::new(AppState::new(users, registry))
+    let registry = Registry::open(&data.join("collections"), &names, provider.clone(), fingerprint, 0.99, 4);
+    Arc::new(AppState::new(users, registry, provider))
 }
 
 /// Two users, alice and bob, and a started server.
@@ -218,6 +224,7 @@ async fn every_endpoint_needs_a_valid_key() {
         ("POST", "/collections", Some(json!({ "name": "other" }))),
         ("POST", "/collections/docs/chunks", Some(upload)),
         ("POST", "/collections/docs/search", Some(question)),
+        ("POST", "/embeddings", Some(json!({ "input_type": "query", "inputs": ["disk"] }))),
     ];
     let hash = crate::users::sha256_hex(&s.alice);
     for (method, path, body) in requests {
@@ -523,6 +530,221 @@ async fn sample_file_downloads_and_uploads() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["embedded"], 6);
     assert_eq!(reply["collection_chunks"], 6);
+}
+
+async fn embeddings_json(state: &Arc<AppState>, key: &str, input_type: &str, inputs: Value) -> (StatusCode, Value) {
+    let body = json!({ "input_type": input_type, "inputs": inputs });
+    call(state, "POST", "/embeddings", Some(key), Some(body)).await
+}
+
+// The same prefixes as in config/server.toml.
+const DOCUMENT_PREFIX: &str = "title: none | text: ";
+const QUERY_PREFIX: &str = "task: search result | query: ";
+const LLAMA_DIMENSIONS: usize = 8;
+
+/// The texts of each embedding request that the fake llama-server received.
+type Received = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// The fake llama-server's vector for a text: texts of different lengths
+/// (up to 8 apart) get different vectors.
+fn fake_vector(text: &str) -> Vec<f32> {
+    let mut vector = vec![0.0; LLAMA_DIMENSIONS];
+    vector[text.len() % LLAMA_DIMENSIONS] = 1.0;
+    vector
+}
+
+/// Starts a fake llama-server on a free port and returns its address. It lists
+/// its vectors in reverse, and misbehaves for texts with certain words.
+async fn fake_llama_server(received: Received) -> String {
+    let models = || async { Json(json!({ "data": [{ "id": "/models/test-gemma.gguf" }] })) };
+    let embed_texts = move |Json(body): Json<Value>| async move {
+        let texts: Vec<String> = serde_json::from_value(body["input"].clone()).unwrap();
+        received.lock().unwrap().push(texts.clone());
+        if texts.iter().any(|text| text.contains("TOO LONG")) {
+            return (StatusCode::BAD_REQUEST, "input is too large").into_response();
+        }
+        let data: Vec<Value> = texts
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, text)| {
+                let mut vector = fake_vector(text);
+                if text.contains("WRONG LENGTH") {
+                    vector = vec![1.0; LLAMA_DIMENSIONS];
+                }
+                if text.contains("WRONG DIMENSIONS") {
+                    vector = vec![1.0];
+                }
+                json!({ "index": index, "embedding": vector })
+            })
+            .collect();
+        Json(json!({ "data": data })).into_response()
+    };
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/embeddings", post(embed_texts));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// A server that uses the real llama-server provider, connected to the fake one.
+async fn setup_with_llama_server(name: &str) -> (Setup, Received) {
+    let received = Received::default();
+    let config = LlamaServerConfig {
+        url: fake_llama_server(received.clone()).await,
+        dimensions: LLAMA_DIMENSIONS,
+        document_prefix: DOCUMENT_PREFIX.into(),
+        query_prefix: QUERY_PREFIX.into(),
+    };
+    let provider = LlamaServerProvider::connect(config).await.unwrap();
+    let mut s = setup(name).await;
+    s.state = start_with(&s.folder.0, Arc::new(provider)).await;
+    // Forget the fingerprint sentences that were embedded at startup.
+    received.lock().unwrap().clear();
+    (s, received)
+}
+
+#[tokio::test]
+async fn documents_get_the_document_prefix_and_keep_their_order() {
+    let (s, received) = setup_with_llama_server("embed-documents").await;
+    // A single document.
+    let (status, reply) = embeddings_json(&s.state, &s.alice, "document", json!(["a"])).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let expected = |text: &str| fake_vector(&format!("{DOCUMENT_PREFIX}{text}"));
+    assert_eq!(
+        reply,
+        json!({
+            "input_type": "document",
+            "model": "test-gemma.gguf",
+            "dimensions": LLAMA_DIMENSIONS,
+            "embeddings": [expected("a")],
+        })
+    );
+
+    // Several documents go to the model as one batch.
+    let (status, reply) = embeddings_json(&s.state, &s.alice, "document", json!(["a", "bb", "ccc"])).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["embeddings"], json!([expected("a"), expected("bb"), expected("ccc")]));
+    let with_prefix = |text: &str| format!("{DOCUMENT_PREFIX}{text}");
+    assert_eq!(
+        *received.lock().unwrap(),
+        [vec![with_prefix("a")], vec![with_prefix("a"), with_prefix("bb"), with_prefix("ccc")]]
+    );
+}
+
+#[tokio::test]
+async fn queries_get_the_query_prefix_and_keep_their_order() {
+    let (s, received) = setup_with_llama_server("embed-queries").await;
+    let expected = |text: &str| fake_vector(&format!("{QUERY_PREFIX}{text}"));
+    let (status, reply) = embeddings_json(&s.state, &s.alice, "query", json!(["a"])).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["input_type"], "query");
+    assert_eq!(reply["dimensions"], LLAMA_DIMENSIONS);
+    assert_eq!(reply["embeddings"], json!([expected("a")]));
+
+    let (status, reply) = embeddings_json(&s.state, &s.alice, "query", json!(["bb", "ccc"])).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["embeddings"], json!([expected("bb"), expected("ccc")]));
+    let with_prefix = |text: &str| vec![format!("{QUERY_PREFIX}{text}")];
+    assert_eq!(
+        *received.lock().unwrap(),
+        [with_prefix("a"), with_prefix("bb"), with_prefix("ccc")]
+    );
+}
+
+#[tokio::test]
+async fn unusable_vectors_and_refused_texts_are_errors() {
+    let (s, _) = setup_with_llama_server("embed-broken").await;
+    for input_type in ["document", "query"] {
+        for text in ["WRONG LENGTH", "WRONG DIMENSIONS", "TOO LONG"] {
+            let (status, reply) = embeddings_json(&s.state, &s.alice, input_type, json!(["fine", text])).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{input_type} {text}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("embedding failed"), "{reply}");
+            assert!(reply.get("embeddings").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn bad_embedding_requests_are_refused() {
+    let (s, received) = setup_with_llama_server("embed-bad").await;
+    let too_many = vec!["text"; MAX_EMBEDDING_INPUTS + 1];
+    for input_type in ["document", "query"] {
+        for inputs in [json!([]), json!([""]), json!(["fine", "  \n"]), json!(too_many)] {
+            let (status, reply) = embeddings_json(&s.state, &s.alice, input_type, inputs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{input_type}: {reply}");
+        }
+    }
+    for (input_type, max_chars) in [("document", MAX_TEXT_CHARS), ("query", MAX_QUESTION_CHARS)] {
+        let too_long = "a".repeat(max_chars + 1);
+        let (status, _) = embeddings_json(&s.state, &s.alice, input_type, json!([too_long])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{input_type}");
+    }
+    for body in [
+        json!({ "input_type": "image", "inputs": ["text"] }),
+        json!({ "inputs": ["text"] }),
+        json!({ "input_type": "query", "inputs": "text" }),
+        json!({ "input_type": "query", "inputs": ["text"], "model": "other" }),
+    ] {
+        let (status, reply) = call(&s.state, "POST", "/embeddings", Some(&s.alice), Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+    // None of these reached the model.
+    assert!(received.lock().unwrap().is_empty());
+
+    // The largest allowed requests are accepted.
+    let largest = json!(vec!["text"; MAX_EMBEDDING_INPUTS]);
+    let (status, reply) = embeddings_json(&s.state, &s.alice, "document", largest).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["embeddings"].as_array().unwrap().len(), MAX_EMBEDDING_INPUTS);
+    for (input_type, max_chars) in [("document", MAX_TEXT_CHARS), ("query", MAX_QUESTION_CHARS)] {
+        let longest = "a".repeat(max_chars);
+        let (status, _) = embeddings_json(&s.state, &s.alice, input_type, json!([longest])).await;
+        assert_eq!(status, StatusCode::OK, "{input_type}");
+    }
+}
+
+#[tokio::test]
+async fn embeddings_share_the_limits_of_uploads_and_searches() {
+    let s = setup("embed-busy").await;
+    let uploading = s.state.uploads.try_acquire().unwrap();
+    let (status, _) = embeddings_json(&s.state, &s.alice, "document", json!([DISK])).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = embeddings_json(&s.state, &s.alice, "query", json!([DISK])).await;
+    assert_eq!(status, StatusCode::OK);
+    drop(uploading);
+
+    let _searching = s.state.searches.try_acquire_many(MAX_SEARCHES_AT_ONCE as u32).unwrap();
+    let (status, _) = embeddings_json(&s.state, &s.alice, "query", json!([DISK])).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // Works again, so the refused and finished requests gave their places back.
+    let (status, _) = embeddings_json(&s.state, &s.alice, "document", json!([DISK])).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn embeddings_change_no_collection() {
+    let s = setup("embed-stateless").await;
+    // Works without any collection, and creates none.
+    let (status, _) = embeddings_json(&s.state, &s.bob, "document", json!([DISK])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!s.folder.0.join("collections").join("bob").exists());
+
+    create(&s.state, &s.alice, "docs").await;
+    upload_json(&s.state, &s.alice, "docs", three_chunks()).await;
+    let folder = s.folder.collection("alice", "docs");
+    let before = snapshot(&folder);
+    let (_, listed_before) = call(&s.state, "GET", "/collections", Some(&s.alice), None).await;
+
+    for input_type in ["document", "query"] {
+        let (status, _) = embeddings_json(&s.state, &s.alice, input_type, json!([DISK, "a new text"])).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(snapshot(&folder), before);
+    let (_, listed) = call(&s.state, "GET", "/collections", Some(&s.alice), None).await;
+    assert_eq!(listed, listed_before);
 }
 
 #[test]

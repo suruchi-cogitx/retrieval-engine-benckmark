@@ -14,6 +14,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use retrieval_core::collection::{Change, ChunkInput, ChunkResult, Collection};
+use retrieval_core::embedding::{EmbeddingProvider, check_vectors};
 use retrieval_core::error::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -37,6 +38,12 @@ const MAX_METADATA_BYTES: usize = 10_000;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Texts per `/embeddings` request. The same as one embedding batch of an
+/// upload, so a request never sends llama-server more at once than an upload.
+const MAX_EMBEDDING_INPUTS: usize = 16;
+/// For the whole request. Shorter than the provider's own limit of 60 s.
+const EMBEDDINGS_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The page, built into the program so no extra file needs to be deployed.
 const PAGE: &str = include_str!("page.html");
 /// A tiny chunk file that testers can download and upload.
@@ -46,17 +53,22 @@ const SAMPLE: &str = include_str!("sample-chunks.json");
 pub struct AppState {
     users: Users,
     collections: Registry,
-    /// Each running search holds one permit. When none are left, the server is busy.
+    /// For `/embeddings`. The same provider that the collections use.
+    embedding: Arc<dyn EmbeddingProvider>,
+    /// Each running search holds one permit, and so does each `/embeddings`
+    /// request for queries. When none are left, the server is busy.
     searches: Semaphore,
-    /// One permit: a single upload runs at a time, across all users.
+    /// One permit: a single upload, or `/embeddings` request for documents,
+    /// runs at a time, across all users.
     uploads: Semaphore,
 }
 
 impl AppState {
-    pub fn new(users: Users, collections: Registry) -> Self {
+    pub fn new(users: Users, collections: Registry, embedding: Arc<dyn EmbeddingProvider>) -> Self {
         Self {
             users,
             collections,
+            embedding,
             searches: Semaphore::new(MAX_SEARCHES_AT_ONCE),
             uploads: Semaphore::new(1),
         }
@@ -72,6 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/collections", get(list_collections).post(create_collection))
         .route("/collections/{name}/chunks", post(upload))
         .route("/collections/{name}/search", post(search))
+        .route("/embeddings", post(embeddings))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Outermost, so even requests refused by the layers above are logged.
         .layer(middleware::from_fn(log_request))
@@ -402,6 +415,132 @@ async fn search(
         reply.collection_chunks,
     );
     Ok(Json(reply))
+}
+
+/// Decides which prefix the provider adds: documents and queries need different ones.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InputType {
+    Document,
+    Query,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingsRequest {
+    input_type: InputType,
+    inputs: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EmbeddingsReply {
+    input_type: InputType,
+    /// The model name that llama-server reported.
+    model: String,
+    dimensions: usize,
+    /// One vector per input, in the same order.
+    embeddings: Vec<Vec<f32>>,
+}
+
+/// Returns the vectors of the given texts. Nothing is stored, and no
+/// collection is read or changed.
+async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<EmbeddingsRequest>, JsonRejection>,
+) -> Result<Json<EmbeddingsReply>, ApiError> {
+    let start = Instant::now();
+    let user = authenticate(&headers, &state.users)?;
+    let Json(request) = body?;
+    check_embedding_inputs(&request)?;
+    let input_type = request.input_type;
+    let context = format!("embeddings {user}");
+
+    // Shared with uploads and searches, so llama-server never gets more
+    // requests at once than those two already allow.
+    let (permits, busy) = match input_type {
+        InputType::Document => (
+            &state.uploads,
+            "an upload or another document embedding is running; try again shortly",
+        ),
+        InputType::Query => (&state.searches, "too many searches at once, try again shortly"),
+    };
+    let _permit = permits.try_acquire().map_err(|_| {
+        log_warn!("{context}: refused, {busy}");
+        ApiError::Busy(busy)
+    })?;
+    let vectors = tokio::time::timeout(
+        EMBEDDINGS_TIMEOUT,
+        embed(state.embedding.as_ref(), input_type, &request.inputs),
+    )
+    .await
+    .map_err(|_| {
+        log_error!("{context}: timed out after {} s", EMBEDDINGS_TIMEOUT.as_secs());
+        ApiError::Timeout("the embedding took too long")
+    })?
+    .map_err(|error| core_error(&context, error))?;
+
+    // The texts and vectors are not logged: they may be private.
+    log_info!(
+        "{context}: input_type={input_type:?} inputs={} total_ms={:.1}",
+        vectors.len(),
+        ms(start.elapsed()),
+    );
+    Ok(Json(EmbeddingsReply {
+        input_type,
+        model: state.embedding.model().to_owned(),
+        dimensions: state.embedding.dimensions(),
+        embeddings: vectors,
+    }))
+}
+
+/// The same length limits as for uploaded texts and for questions. A text that
+/// is too long is refused, never cut off.
+fn check_embedding_inputs(request: &EmbeddingsRequest) -> Result<(), ApiError> {
+    let count = request.inputs.len();
+    if !(1..=MAX_EMBEDDING_INPUTS).contains(&count) {
+        return Err(ApiError::BadRequest(format!(
+            "inputs must have 1 to {MAX_EMBEDDING_INPUTS} texts, not {count}"
+        )));
+    }
+    let max_chars = match request.input_type {
+        InputType::Document => MAX_TEXT_CHARS,
+        InputType::Query => MAX_QUESTION_CHARS,
+    };
+    for (position, text) in request.inputs.iter().enumerate() {
+        if text.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!("inputs[{position}] is empty")));
+        }
+        if text.chars().count() > max_chars {
+            return Err(ApiError::BadRequest(format!(
+                "inputs[{position}] has more than {max_chars} characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn embed(
+    provider: &dyn EmbeddingProvider,
+    input_type: InputType,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>, Error> {
+    let vectors = match input_type {
+        InputType::Document => {
+            let texts: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            provider.embed_documents(&texts).await?
+        }
+        // The provider embeds one query at a time, so they follow each other.
+        InputType::Query => {
+            let mut vectors = Vec::with_capacity(inputs.len());
+            for text in inputs {
+                vectors.push(provider.embed_query(text).await?);
+            }
+            vectors
+        }
+    };
+    check_vectors(&vectors, inputs.len(), provider.dimensions())?;
+    Ok(vectors)
 }
 
 /// Accepts only `Authorization: Bearer <key>` with a known key, and returns its user.
