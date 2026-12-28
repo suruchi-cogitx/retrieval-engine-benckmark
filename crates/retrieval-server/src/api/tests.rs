@@ -225,6 +225,7 @@ async fn every_endpoint_needs_a_valid_key() {
         ("POST", "/collections/docs/chunks", Some(upload)),
         ("POST", "/collections/docs/search", Some(question)),
         ("POST", "/embeddings", Some(json!({ "input_type": "query", "inputs": ["disk"] }))),
+        ("POST", "/embeddings/chunks", Some(three_chunks())),
     ];
     let hash = crate::users::sha256_hex(&s.alice);
     for (method, path, body) in requests {
@@ -745,6 +746,118 @@ async fn embeddings_change_no_collection() {
     assert_eq!(snapshot(&folder), before);
     let (_, listed) = call(&s.state, "GET", "/collections", Some(&s.alice), None).await;
     assert_eq!(listed, listed_before);
+}
+
+async fn embed_chunks_json(state: &Arc<AppState>, key: &str, chunks: Value) -> (StatusCode, Value) {
+    call(state, "POST", "/embeddings/chunks", Some(key), Some(chunks)).await
+}
+
+#[tokio::test]
+async fn chunks_get_their_own_vectors_across_batches() {
+    let (s, received) = setup_with_llama_server("embed-chunks").await;
+    // More than one batch of 16. Neighbouring texts differ in length, so a
+    // vector given to the wrong chunk would be noticed.
+    let text = |i: usize| "a".repeat(i + 1);
+    let chunks: Vec<Value> = (0..20)
+        .map(|i| json!({ "chunk_id": format!("C{i}"), "text": text(i), "source": "ignored.md" }))
+        .collect();
+    let (status, reply) = embed_chunks_json(&s.state, &s.alice, json!(chunks)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let expected: Vec<Value> = (0..20)
+        .map(|i| {
+            let vector = fake_vector(&format!("{DOCUMENT_PREFIX}{}", text(i)));
+            json!({ "chunk_id": format!("C{i}"), "embedding": vector })
+        })
+        .collect();
+    assert_eq!(
+        reply,
+        json!({ "model": "test-gemma.gguf", "dimensions": LLAMA_DIMENSIONS, "results": expected })
+    );
+    // Only the prefix and the text were sent, in batches of 16 and 4.
+    let sent = received.lock().unwrap().clone();
+    assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [16, 4]);
+    let texts: Vec<String> = (0..20).map(|i| format!("{DOCUMENT_PREFIX}{}", text(i))).collect();
+    assert_eq!(sent.concat(), texts);
+}
+
+#[tokio::test]
+async fn a_chunk_file_can_be_embedded_as_it_is() {
+    let s = setup("embed-file").await;
+    let sample: Value = serde_json::from_str(SAMPLE).unwrap();
+    let (status, reply) = embed_chunks_json(&s.state, &s.alice, sample.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let expected: Vec<&str> = sample
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chunk| chunk["chunk_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids(&reply), expected);
+}
+
+#[tokio::test]
+async fn bad_chunk_embedding_requests_are_refused() {
+    let (s, received) = setup_with_llama_server("embed-chunks-bad").await;
+    let many = |count: usize| -> Value {
+        (0..count).map(|i| json!({ "chunk_id": format!("C{i}"), "text": "text" })).collect()
+    };
+    for chunks in [
+        json!([]),
+        many(MAX_CHUNKS_PER_UPLOAD + 1),
+        json!([{ "chunk_id": "A", "text": "one" }, { "chunk_id": "A", "text": "two" }]),
+        json!([{ "chunk_id": " ", "text": "text" }]),
+        json!([{ "chunk_id": "A", "text": "  \n" }]),
+        json!([{ "chunk_id": "A", "text": "a".repeat(MAX_TEXT_CHARS + 1) }]),
+    ] {
+        let (status, reply) = embed_chunks_json(&s.state, &s.alice, chunks).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+    for chunks in [
+        json!([{ "text": "no ID" }]),
+        json!([{ "chunk_id": "A" }]),
+        json!({ "chunks": [{ "chunk_id": "A", "text": "text" }] }),
+    ] {
+        let (status, reply) = embed_chunks_json(&s.state, &s.alice, chunks).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+    // None of these reached the model.
+    assert!(received.lock().unwrap().is_empty());
+
+    let (status, reply) = embed_chunks_json(&s.state, &s.alice, many(MAX_CHUNKS_PER_UPLOAD)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(ids(&reply).len(), MAX_CHUNKS_PER_UPLOAD);
+
+    // A failure in the second batch fails the whole request.
+    let mut chunks = many(20);
+    chunks[18]["text"] = json!("TOO LONG");
+    let (status, reply) = embed_chunks_json(&s.state, &s.alice, chunks).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert!(reply.get("results").is_none());
+}
+
+#[tokio::test]
+async fn chunk_embeddings_store_nothing_and_share_the_upload_limit() {
+    let s = setup("embed-chunks-stateless").await;
+    let (status, _) = embed_chunks_json(&s.state, &s.bob, three_chunks()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!s.folder.0.join("collections").join("bob").exists());
+
+    create(&s.state, &s.alice, "docs").await;
+    upload_json(&s.state, &s.alice, "docs", three_chunks()).await;
+    let folder = s.folder.collection("alice", "docs");
+    let before = snapshot(&folder);
+    // The same chunk ID with another text would change the collection in an upload.
+    let changed = json!([{ "chunk_id": "DISK", "text": "a new text" }]);
+    let (status, _) = embed_chunks_json(&s.state, &s.alice, changed).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot(&folder), before);
+
+    let uploading = s.state.uploads.try_acquire().unwrap();
+    let (status, _) = embed_chunks_json(&s.state, &s.alice, three_chunks()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(uploading);
+    let (status, _) = embed_chunks_json(&s.state, &s.alice, three_chunks()).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[test]

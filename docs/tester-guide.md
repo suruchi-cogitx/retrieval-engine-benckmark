@@ -107,6 +107,26 @@ one vector per text in the order you sent them.
   similarity. Negative numbers inside a vector are normal.
 - Status 503 means the server is busy: try again shortly.
 
+### Embeddings for a chunk file
+
+`POST /embeddings/chunks` takes a chunk file as it is (see *File format*) and
+returns a vector for each chunk. Nothing is stored.
+
+```bash
+curl -s -X POST $URL/embeddings/chunks -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" --data-binary @sample-chunks.json
+```
+
+The reply has `model`, `dimensions` and `results`: one `chunk_id` and
+`embedding` per chunk, in the order of the file.
+
+- Send 1 to 256 chunks per request, each with a unique `chunk_id` and a `text`
+  of up to 20,000 characters. Split larger files into several requests.
+- Only `text` is embedded, always as a document. Other fields are ignored.
+- If one chunk fails, the whole request fails.
+- Status 503 means an upload or another embedding request is running: try again
+  shortly.
+
 ## Please report back
 
 - What worked and what did not, with any error message shown.

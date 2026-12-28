@@ -3,6 +3,7 @@
 //! Every endpoint except `/` and `/health` needs `Authorization: Bearer <key>`.
 //! The key decides the user, and a user only ever sees their own collections.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/collections/{name}/chunks", post(upload))
         .route("/collections/{name}/search", post(search))
         .route("/embeddings", post(embeddings))
+        .route("/embeddings/chunks", post(chunk_embeddings))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Outermost, so even requests refused by the layers above are logged.
         .layer(middleware::from_fn(log_request))
@@ -541,6 +543,102 @@ async fn embed(
     };
     check_vectors(&vectors, inputs.len(), provider.dimensions())?;
     Ok(vectors)
+}
+
+/// One entry of a chunk file. Its other fields are ignored, so a chunk file
+/// can be sent as it is.
+#[derive(Deserialize)]
+struct EmbeddingChunk {
+    chunk_id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct ChunkEmbeddingsReply {
+    /// The model name that llama-server reported.
+    model: String,
+    dimensions: usize,
+    /// One per chunk, in the same order.
+    results: Vec<ChunkEmbedding>,
+}
+
+#[derive(Serialize)]
+struct ChunkEmbedding {
+    chunk_id: String,
+    embedding: Vec<f32>,
+}
+
+/// Returns the vectors of a list of chunks, embedded as documents like those of
+/// an upload. Nothing is stored, and no collection is read or changed.
+async fn chunk_embeddings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<Vec<EmbeddingChunk>>, JsonRejection>,
+) -> Result<Json<ChunkEmbeddingsReply>, ApiError> {
+    let start = Instant::now();
+    let user = authenticate(&headers, &state.users)?;
+    let Json(chunks) = body?;
+    check_embedding_chunks(&chunks)?;
+    let (ids, texts): (Vec<String>, Vec<String>) =
+        chunks.into_iter().map(|chunk| (chunk.chunk_id, chunk.text)).unzip();
+    let context = format!("chunk embeddings {user}");
+
+    // Shared with uploads: both send llama-server one batch after another.
+    let _permit = state.uploads.try_acquire().map_err(|_| {
+        log_warn!("{context}: refused, an upload or another document embedding is running");
+        ApiError::Busy("an upload or another document embedding is running; try again shortly")
+    })?;
+    let embed_all = async {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(MAX_EMBEDDING_INPUTS) {
+            vectors.extend(embed(state.embedding.as_ref(), InputType::Document, batch).await?);
+        }
+        Ok::<_, Error>(vectors)
+    };
+    let vectors = tokio::time::timeout(UPLOAD_TIMEOUT, embed_all)
+        .await
+        .map_err(|_| {
+            log_error!("{context}: timed out after {} s", UPLOAD_TIMEOUT.as_secs());
+            ApiError::Timeout("the embedding took too long")
+        })?
+        .map_err(|error| core_error(&context, error))?;
+
+    log_info!("{context}: chunks={} total_ms={:.1}", vectors.len(), ms(start.elapsed()));
+    Ok(Json(ChunkEmbeddingsReply {
+        model: state.embedding.model().to_owned(),
+        dimensions: state.embedding.dimensions(),
+        // `embed` has checked that every text has a vector.
+        results: ids
+            .into_iter()
+            .zip(vectors)
+            .map(|(chunk_id, embedding)| ChunkEmbedding { chunk_id, embedding })
+            .collect(),
+    }))
+}
+
+fn check_embedding_chunks(chunks: &[EmbeddingChunk]) -> Result<(), ApiError> {
+    let count = chunks.len();
+    if !(1..=MAX_CHUNKS_PER_UPLOAD).contains(&count) {
+        return Err(ApiError::BadRequest(format!(
+            "a request needs 1 to {MAX_CHUNKS_PER_UPLOAD} chunks, not {count}"
+        )));
+    }
+    let mut seen = HashSet::new();
+    for (position, EmbeddingChunk { chunk_id, text }) in chunks.iter().enumerate() {
+        let problem = if chunk_id.trim().is_empty() {
+            format!("the chunk at position {position} has an empty chunk_id")
+        } else if !seen.insert(chunk_id.as_str()) {
+            format!("chunk {chunk_id} appears twice")
+        } else if text.trim().is_empty() {
+            format!("chunk {chunk_id} has no text")
+        } else if text.chars().count() > MAX_TEXT_CHARS {
+            format!("chunk {chunk_id} has more than {MAX_TEXT_CHARS} characters")
+        } else {
+            continue;
+        };
+        return Err(ApiError::BadRequest(problem));
+    }
+    Ok(())
 }
 
 /// Accepts only `Authorization: Bearer <key>` with a known key, and returns its user.
